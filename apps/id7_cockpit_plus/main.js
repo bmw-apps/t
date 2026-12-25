@@ -9,6 +9,7 @@
  * Strict Node 8.16.2 (ES2017): no optional chaining, no ??, no dependencies.
  */
 
+const fs = require('fs');
 const mgu = require('./kit/mgu');
 const fontsMod = require('./kit/fonts');
 const { tm, setLanguage } = require('./kit/i18n');
@@ -18,7 +19,7 @@ const { EfficiencyTracker } = require('./efficiency');
 const { VehicleProfile } = require('./vehicle_profile');
 const { OverlayRenderer } = require('./overlay_renderer');
 const { formatTemp, formatSpeed } = require('./units');
-const { reconcileVisionSettings, effectiveVisionMode, VisionModeWriter } = require('./vision_settings'); // menu lock + vision-mode file (Yanosik vs Waze)
+const { reconcileVisionSettings, effectiveVisionMode, resolveHudModeState, VisionModeWriter, HudMapModeWriter } = require('./vision_settings'); // menu lock + vision/hud-map control files
 const { formatYanosikDiagRow } = require('./yanosik_tracker');
 
 function asciiOnly(str) {
@@ -166,6 +167,14 @@ function createBackgroundRuntime(bg) {
     setLanguage(requestedUiLanguage(settings.get('uiLanguage')));
     installStockBmwFonts(fontsMod, { cacheDir: dataDir, log });
 
+    // clusterProfile was removed in v0.9.21; clear any stale saved value on boot
+    if (settings.values && settings.values.clusterProfile !== undefined) {
+        delete settings.values.clusterProfile;
+        if (settings.file) {
+            try { fs.writeFileSync(settings.file, JSON.stringify(settings.values, null, 1)); } catch (e) { /* read-only */ }
+        }
+    }
+
     // Migrate legacy v0.6/v0.7.0 rightWidgetMode dropdown into widgetMedia + widgetTrip checkboxes once
     if (settings.values && settings.values.rightWidgetMode !== undefined) {
         const leg = settings.values.rightWidgetMode;
@@ -203,10 +212,13 @@ function createBackgroundRuntime(bg) {
     // side treats a file older than 10 s as 'off' (Cockpit+ stopped or crashed). A failed write
     // is retried on the next tick.
     const visionModeWriter = new VisionModeWriter({ log });
+    const hudMapModeWriter = new HudMapModeWriter({ log });
     let runtimeStopped = false; // after cleanup() the file stays 'off' (no late tick revives the reader)
     const currentVisionMode = (vs) => (runtimeStopped ? 'off'
         : effectiveVisionMode(vs, { cockpitEnabled: settings.get('enabled') !== false }));
+    const currentHudMapMode = () => resolveHudModeState(settings, { runtimeStopped }).hudMapControl;
     visionModeWriter.write(currentVisionMode(visionSettings));
+    hudMapModeWriter.write(currentHudMapMode());
 
     const hub = new SignalHub(bg);
     const effTracker = new EfficiencyTracker();
@@ -224,6 +236,8 @@ function createBackgroundRuntime(bg) {
         visionSettings,
         // vision-mode control file writer; lastWritten()/path for diagnostics
         visionModeWriter,
+        // HUD-map lease writer (allow | off for waze-on-cluster's HUD feed)
+        hudMapModeWriter,
         diagVisible: false,
         layoutPosVisible: false,
         alertPreviewKey: null,
@@ -271,8 +285,9 @@ function createBackgroundRuntime(bg) {
         },
         tick(nowMs, forceUi) {
             const now = typeof nowMs === 'number' ? nowMs : Date.now();
-            // before render (which may throw): refreshes the lease every 2 s, retries a failed write
+            // before render (which may throw): refresh lease files every 2 s, retry failed writes
             visionModeWriter.write(currentVisionMode(state.visionSettings));
+            hudMapModeWriter.write(currentHudMapMode());
             const model = state.computeModel(now);
             renderer.render(model, settings.values, now);
             const animating = Boolean(model.telemetry && model.telemetry.hudNav && model.telemetry.hudNav.laneAnimating);
@@ -286,9 +301,11 @@ function createBackgroundRuntime(bg) {
         },
         cleanup() {
             clearInterval(timer);
-            // best effort: stop the center-screen reader now instead of waiting for the 10 s lease
+            // best effort: stop the center-screen reader now instead of waiting for the 10 s lease,
+            // and allow standalone Mapy Na Zegarach HUD map again when Cockpit+ exits.
             runtimeStopped = true;
             visionModeWriter.write('off');
+            hudMapModeWriter.write('allow');
             if (speedFastTimer) {
                 clearTimeout(speedFastTimer);
                 speedFastTimer = null;
@@ -323,7 +340,7 @@ function createBackgroundRuntime(bg) {
         if (active && !mediaMarqueeTimer) {
             mediaMarqueeTimer = setInterval(() => {
                 try { flushMediaFast(); } catch (e) { log.warn('marquee tick: ' + (e.message || e)); }
-            }, 66);
+            }, 33);
             if (mediaMarqueeTimer && typeof mediaMarqueeTimer.unref === 'function') mediaMarqueeTimer.unref();
         } else if (!active && mediaMarqueeTimer) {
             clearInterval(mediaMarqueeTimer);
@@ -350,6 +367,10 @@ function createBackgroundRuntime(bg) {
             clearInterval(effBarTimer);
             effBarTimer = null;
         }
+    }
+    function syncRightWidgetTimers() {
+        syncMediaMarqueeTimer(Boolean(renderer.mediaMarqueeActive));
+        syncEffBarTimer(Boolean(renderer.effBarAnimating));
     }
     let lastSpeedFastAt = 0;
     let speedFastTimer = null;
@@ -402,7 +423,16 @@ function createBackgroundRuntime(bg) {
     hub.start();
     if (hub.mediaTracker) {
         hub.mediaTracker.onBcClick = () => {
-            try { state.tick(Date.now(), false); } catch (e) { log.warn('bc tick: ' + (e.message || e)); }
+            const now = Date.now();
+            try {
+                if (settings.get('enabled') !== false &&
+                    typeof renderer.renderRightWidgetFast === 'function' &&
+                    renderer.renderRightWidgetFast(hub.mediaTracker.snapshot(now, Boolean(settings.get('demoMode'))), settings.values, now)) {
+                    syncRightWidgetTimers();
+                    return;
+                }
+                state.tick(now, false);
+            } catch (e) { log.warn('bc tick: ' + (e.message || e)); }
         };
         hub.mediaTracker.onMediaChange = () => {
             if (!mediaFastTimer) {
@@ -428,6 +458,7 @@ function createBackgroundRuntime(bg) {
         }
         state.visionSettings = vr;
         visionModeWriter.write(currentVisionMode(vr));
+        hudMapModeWriter.write(currentHudMapMode());
         setLanguage(requestedUiLanguage(settings.get('uiLanguage')));
         hub.syncDemand(settings.values, { diagVisible: state.diagVisible });
         const nowEnabled = settings.get('enabled') !== false;
@@ -495,13 +526,22 @@ mgu.run({
         let lastVisionLocks = null;
         const syncVisionLocks = (force) => {
             const r = reconcileVisionSettings(settings);
-            const hudDisabled = r.yanosikLocked || !r.yanosikEnabled;
-            const pair = (r.wazeLocked ? 'W' : 'w') + (r.yanosikLocked ? 'Y' : 'y') + (hudDisabled ? 'H' : 'h');
+            const hs = resolveHudModeState(settings);
+            const hudDisabled = r.yanosikLocked || !r.yanosikEnabled || !hs.hudActive || hs.hudMode !== 'all';
+            const navModeEnabled = hs.allowGuidanceOnHud;
+            const telemetryEnabled = hs.allowTelemetryOnHud;
+            const pair = (r.wazeLocked ? 'W' : 'w') + (r.yanosikLocked ? 'Y' : 'y') +
+                (hudDisabled ? 'H' : 'h') + (navModeEnabled ? 'N' : 'n') + (telemetryEnabled ? 'T' : 't');
             if (!force && pair === lastVisionLocks) return;
             lastVisionLocks = pair;
             ui.enabled('SET_WAZETURNETA', !r.wazeLocked);
             ui.enabled('SET_YANOSIKALERTS', !r.yanosikLocked);
             ui.enabled('SET_HUDYANOSIK', !hudDisabled);
+            ui.enabled('SET_HUDNAVMODE', navModeEnabled);
+            ui.enabled('SET_HUDHEADWAY', telemetryEnabled);
+            ui.enabled('SET_HUDLINE1', telemetryEnabled);
+            ui.enabled('SET_HUDLINE2', telemetryEnabled);
+            ui.enabled('SET_HUDLINE3', telemetryEnabled);
         };
         syncVisionLocks(true);
 
@@ -701,12 +741,16 @@ mgu.run({
                 '  |  ' + tm('Gear') + ': ' + settings.display('gearDisplay');
             setTwoRow('TAB_CLUSTER', tm('Cluster'), clusLine);
 
-            const hwMode = settings.get('hudHeadway') || 'full';
-            const hudLine = tm('Nav') + ': ' + settings.display('hudNavMode') +
-                '  |  ' + tm('Headway') + ': ' + settings.display('hudHeadway') +
-                '  |  ' + settings.display('hudLine1') +
-                '/' + settings.display('hudLine2') +
-                '/' + settings.display('hudLine3');
+            const hudModeVal = resolveHudModeState(settings).hudMode;
+            const hudLine = hudModeVal === 'all'
+                ? (settings.display('hudMode') +
+                    '  |  ' + tm('Nav') + ': ' + settings.display('hudNavMode') +
+                    '  |  ' + settings.display('hudLine1') +
+                    '/' + settings.display('hudLine2') +
+                    '/' + settings.display('hudLine3'))
+                : (hudModeVal === 'guidance_only'
+                    ? (settings.display('hudMode') + '  |  ' + tm('Nav') + ': ' + settings.display('hudNavMode'))
+                    : settings.display('hudMode'));
             setTwoRow('TAB_HUD', tm('HUD'), hudLine);
         }
 
@@ -729,7 +773,9 @@ mgu.run({
                             : (sum.panelAllowed ? ('panel ' + renderer.slotStatus.panelSlot + ' [RW:' + (sum.rightWidgetPage || 'off') + ']') : 'cluster idle'))));
             const hudNote = sum.hudYieldedToNav ? ('HUD yielded (' + (yieldReasonName(sum.hudYieldReason) || tm('nav')) + ')')
                 : (sum.wocHudOverlay ? 'HUD 3-line over Waze'
-                    : (sum.showOwnHudNav ? ('HUD ' + (sum.showHudRoad ? 'RoadBanner+Nav' : 'FullNav')) : (sum.showHud ? 'HUD 3-line' : 'HUD off')));
+                    : (sum.showOwnHudNav ? ('HUD ' + (sum.showHudRoad ? 'RoadBanner+Nav' : 'FullNav'))
+                        : (sum.showHud ? 'HUD 3-line' : (sum.showHudYanosik ? 'HUD Yanosik' : 'HUD off'))));
+            const hudModeDiag = 'hud=' + (sum.hudMode || 'all') + '(woc:' + (sum.hudMapControl || 'allow') + ')';
             const fSt = getFontStatus();
             const fontTag = fSt.source === 'bmw_stock_ttf'
                 ? 'BMW TTF'
@@ -753,7 +799,7 @@ mgu.run({
             setTwoRow(
                 'DIAG_RENDER',
                 'Cluster & HUD Renderer (' + connState + ' - Font: ' + fontTag + ')',
-                clusterModeNote + ' | ' + hostTag + (sum.mapHostedInto ? '->' + sum.mapHostedInto : '') + maskTag + guardTag + ' | ' + wocTag + ' | ' + hudNote + ' | Layers: ' + renderer.layerCount() + '/64 (' +
+                clusterModeNote + ' | ' + hostTag + (sum.mapHostedInto ? '->' + sum.mapHostedInto : '') + maskTag + guardTag + ' | ' + wocTag + ' | ' + hudModeDiag + ' ' + hudNote + ' | Layers: ' + renderer.layerCount() + '/64 (' +
                     (renderer.pixelBytesTotal() / 1048576).toFixed(2) + ' MiB)' + refusedNote
             );
 
@@ -812,7 +858,8 @@ mgu.run({
                 effectiveVisionMode(yRec, { cockpitEnabled: settings.get('enabled') !== false });
             const yModeAgeMs = visionModeWriter ? visionModeWriter.modeAgeMs() : 0;
             const yBarShown = Boolean(sum.showPanelYanosikBar || sum.showNativeMapYanosikBar);
-            const yRow = formatYanosikDiagRow(yd, yRec, yModeWritten, yModeAgeMs, yBarShown);
+            const yHudShown = Boolean(sum.showHudYanosik);
+            const yRow = formatYanosikDiagRow(yd, yRec, yModeWritten, yModeAgeMs, yBarShown, yHudShown);
             setTwoRow('DIAG_YANOSIK', yRow.row1, yRow.row2);
 
             const lv = t.leadVehicle || {};
@@ -938,8 +985,11 @@ mgu.run({
                     ' | IAT: ' + fmtTempAscii(t.iatC, units)
             );
 
+            const gdActive = sum.showGearDigit ? 'bottom next to D'
+                : (sum.gearDisplay === 'below_speed' && sum.inNormalD ? 'below speed'
+                    : (sum.gearDisplay === 'off' ? 'off' : 'hidden'));
             const gearDesc = sum.inNormalD
-                ? ('D' + Math.round(t.gear) + ' (white digit shown next to D)')
+                ? ('D' + Math.round(t.gear) + ' [' + gdActive + (sum.mdriveActive ? ', MDrive' : '') + ']')
                 : ((t.stage || '--') + ' / prog=' + (t.program || 'D') + ' / gear=' + (t.gear !== null ? t.gear : '--') + ' (hidden)');
             const swTag = t.driverBraking === true ? 'ON' : (t.driverBraking === false ? 'OFF' : '--');
             const barTag = (typeof t.brakeBar === 'number' && isFinite(t.brakeBar)) ? (t.brakeBar.toFixed(1) + ' bar, ') : '';
@@ -1133,6 +1183,8 @@ mgu.run({
                 runtime.layoutPosVisible = shown;
                 if (shown) syncLayoutPosStatus();
                 tick(Date.now(), shown);
+            } else if (name === 'HUD') {
+                if (shown) syncVisionLocks(true);
             } else if (name === 'COCKPIT_NAV') {
                 // the HMI may rebuild the screen (updateResources after a language change): re-send the locks
                 if (shown) {

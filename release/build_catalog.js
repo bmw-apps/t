@@ -300,6 +300,7 @@ function main() {
   // Merge any upstream-built native & control components cleanly
   const mergedExtras = loadExtraCatalogEntries(opts.extraCatalogs, baseReleaseUrl, DIST_DIR);
 
+  const storeAppTitle = 'Cockpit+ PL';
   const localComponents = [
     {
       id: toolManifest.id,
@@ -331,12 +332,12 @@ function main() {
     {
       id: appManifest.id,
       kind: 'app',
-      title: appManifest.title,
+      title: storeAppTitle,
       description: appManifest.description,
       texts: {
         pl: {
-          title: 'Cockpit+',
-          description: 'Cockpit+ dla BMW iDrive 7 oferuje nawigację FullView, konfigurowalne widżety zestawu wskaźników i HUD. Wersja 0.9.34: usprawnienie odczytu ostrzeżeń Yanosik oraz wyświetlanie na HUD, poprawki błędów mapy dzień/noc, poprawka wyświetlania D1-D8 w dolnej części ekranu. WAŻNE: Ostrzeżenia Yanosik nie działają razem z odczytem Kart Manewru Waze ze względu na ograniczenia CPU. Aby funkcje te działały poprawnie: 1) dla Ostrzeżeń Yanosik trzeba mieć uruchomionego Yanosika w tle oraz widoczny ekran CarPlay na ekranie głównym, a 2) dla Kart Manewru Waze otwartą aplikację Waze w widoku pełnoekranowym. PROBLEM Z INSTALACJĄ? Rozwiązanie na stronie: tinyurl.com/3ttw2cva'
+          title: storeAppTitle,
+          description: 'Cockpit+ dla BMW iDrive 7 oferuje nawigację FullView, konfigurowalne widżety zestawu wskaźników i HUD. Wersja 0.9.35: wybór trybu wyświetlania HUD (Wszystko / Ostrzeżenia Yanosik / Wskazówki dojazdu / Mapa / Wył.) sterujący widocznością mapy na HUD w Mapy na zegarach, odcinkowy pomiar prędkości Yanosik z odczytem limitu km/h i trybem aktywnego pomiaru, nowa ikona i nazwa Cockpit+ PL, płynniejsze i wolniejsze przewijanie długich tytułów piosenek, natychmiastowe przełączanie widżetu przyciskiem BC oraz poprawka wyświetlania biegu D1-D8 na dolnym pasku. WAŻNE: Ostrzeżenia Yanosik nie działają razem z odczytem Kart Manewru Waze ze względu na ograniczenia CPU. Aby funkcje te działały poprawnie: 1) dla Ostrzeżeń Yanosik trzeba mieć uruchomionego Yanosika w tle oraz widoczny ekran CarPlay na ekranie głównym, a 2) dla Kart Manewru Waze otwartą aplikację Waze w widoku pełnoekranowym. PROBLEM Z INSTALACJĄ? Rozwiązanie na stronie: tinyurl.com/3ttw2cva'
         },
         'zh-CN': {
           title: 'Cockpit+ 驾驶舱增强',
@@ -375,7 +376,7 @@ function main() {
   const mguStoreMeta = {
     apps: Object.assign({}, mergedExtras.appsMeta, {
       [appManifest.id]: {
-        title: appManifest.title,
+        title: storeAppTitle,
         description: appManifest.description,
         author: appManifest.author,
         icon: iconName,

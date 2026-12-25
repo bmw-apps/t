@@ -43,8 +43,8 @@ const { buildStockBackdrop } = require('./image_decode');
 const { COVER_SIDE, computeTitleMarquee, resolveRightWidgetPage } = require('./media_tracker');
 const { computeIceBatteryCharge } = require('./signals');
 const { LayoutStore, resolveWidgetRect } = require('./layout_config');
-const { reconcileVisionSettings } = require('./vision_settings');
-const { formatYanosikDistance, formatYanosikBarText, formatYanosikHudParts } = require('./yanosik_format');
+const { reconcileVisionSettings, resolveHudModeState } = require('./vision_settings');
+const { formatYanosikDistance, formatYanosikBarText, formatYanosikHudParts, formatYanosikAlertBarParts, formatYanosikAlertHudParts } = require('./yanosik_format');
 const {
     shortName: yanosikShortName,
     getCategory: yanosikGetCategory,
@@ -516,8 +516,7 @@ function scaledYanosikBarMetrics(scale) {
 /** Alert_Bar text for an Active_Alert in the Cockpit language ("Fotoradar za 650 m" / "Speed camera in 650 m"). */
 function yanosikBarTextOf(alert, lang) {
     if (!alert) return '';
-    const name = yanosikShortName(alert.category, lang);
-    return formatYanosikBarText(name, Number(alert.distM) || 0, lang);
+    return formatYanosikAlertBarParts(alert, yanosikShortName(alert.category, lang), lang).text;
 }
 
 /**
@@ -526,10 +525,8 @@ function yanosikBarTextOf(alert, lang) {
  */
 function yanosikBarTextParts(alert, lang) {
     if (!alert) return null;
-    const name = yanosikShortName(alert.category, lang);
-    const connector = lang === 'pl' ? ' za ' : ' in ';
-    const dist = formatYanosikDistance(Number(alert.distM) || 0, lang);
-    return { name, connector, dist, lead: name + connector };
+    const p = formatYanosikAlertBarParts(alert, yanosikShortName(alert.category, lang), lang);
+    return { name: p.name, connector: p.connector, dist: p.dist, lead: p.lead };
 }
 
 const HUD_YANOSIK_NUDGE_X_MIN = -16;
@@ -550,8 +547,7 @@ function clampHudYanosikNudge(x, y) {
 /** Plain-text HUD alert parts ("POLICJA 1,4 KM" / "POLICE 1.4 KM"). */
 function yanosikHudTextParts(alert, lang) {
     if (!alert) return null;
-    const name = yanosikShortName(alert.category, lang);
-    return formatYanosikHudParts(name, Number(alert.distM) || 0, lang);
+    return formatYanosikAlertHudParts(alert, yanosikShortName(alert.category, lang), lang);
 }
 
 const YANOSIK_TEXT_OPTS = Object.freeze({ font: 'bold', literal: true });
@@ -1399,6 +1395,12 @@ class OverlayRenderer {
         this._effBar = null;
         this._lastEffCtx = null;
         this._marqueeCv = null;
+        this._marqueeTextCache = null;
+        this._mediaStaticCache = null;
+        this._wingBgCache = Object.create(null);
+        this._radialGlowCache = Object.create(null);
+        this._rwPageRenderCache = Object.create(null);
+        this._lastRightCtx = null;
         this.ClusterRenderCtor = o.ClusterRender || ClusterRender;
         this.layoutStore = new LayoutStore(o.layoutPath);
         this.isBench = Boolean(o.allowPanel || process.env.COCKPIT_PLUS_BENCH === '1' || process.env.CLUSTER_METRICS_BENCH === '1');
@@ -1842,9 +1844,10 @@ class OverlayRenderer {
             this.lastWazeFeatCheck = now;
             this.wazeFeaturesStatus = inspectWazeFeaturesConfig(this.wocDir);
         }
-        const enabled = s.enabled !== false;
-        const targetPref = s.displayTarget || 'both';
-        const wantHud = enabled && (targetPref === 'both' || targetPref === 'hud');
+        const hudState = resolveHudModeState(s);
+        const enabled = hudState.cockpitEnabled;
+        const targetPref = hudState.targetPref;
+        const wantHud = hudState.hudActive;
         const wantCluster = enabled && (targetPref === 'both' || targetPref === 'cluster');
         const wazeOn = this._readWazeStatus(now);
 
@@ -1926,35 +1929,44 @@ class OverlayRenderer {
         this._syncMapHost(wantHostMode, s.mapBezelFeather || 'custom', false, panelAllowed && !isOuterOnlyMode, s.mapBezelFeatherCustomPx, s.comfortWingsGaugeType);
         this._syncNativeMapZoom(s.nativeMapZoom);
 
+        const wocHudActive = Boolean(wocHudOn && hudState.allowMapOnHud);
         let hudYieldedToNav = false;
         let hudYieldReason = '';
         if (hudCallYield) {
             hudYieldedToNav = true;
             hudYieldReason = 'phone_call';
-        } else if (hudNavMode === 'yield_route') {
-            hudYieldedToNav = routeOn || wocHudOn;
-            hudYieldReason = wocHudOn ? 'waze_hud' : (routeOn ? 'route' : '');
-        } else if (!wocHudOn && hudNavMode === 'own_nav_minimap') {
-            hudYieldedToNav = miniMapOn || fallbackNavOn;
-            hudYieldReason = miniMapOn ? (hn.miniMapReason || 'minimap') : (fallbackNavOn ? 'bmw_nav_fallback' : '');
-        } else if (!wocHudOn && hudNavMode === 'yield_lanes') {
-            hudYieldedToNav = lanesOn || miniMapOn || fallbackNavOn;
-            hudYieldReason = miniMapOn ? (hn.miniMapReason || 'minimap') : (lanesOn ? 'lanes' : (fallbackNavOn ? 'bmw_nav_fallback' : ''));
+        } else if (hudState.allowGuidanceOnHud || hudState.allowTelemetryOnHud) {
+            const effectiveNavYieldMode = (hudState.hudMode === 'guidance_only' &&
+                (hudNavMode === 'yield_route' || hudNavMode === 'keep'))
+                ? 'own_nav_minimap' : hudNavMode;
+            if (effectiveNavYieldMode === 'yield_route') {
+                hudYieldedToNav = routeOn || wocHudActive;
+                hudYieldReason = wocHudActive ? 'waze_hud' : (routeOn ? 'route' : '');
+            } else if (!wocHudActive && effectiveNavYieldMode === 'own_nav_minimap') {
+                hudYieldedToNav = miniMapOn || fallbackNavOn;
+                hudYieldReason = miniMapOn ? (hn.miniMapReason || 'minimap') : (fallbackNavOn ? 'bmw_nav_fallback' : '');
+            } else if (!wocHudActive && effectiveNavYieldMode === 'yield_lanes') {
+                hudYieldedToNav = lanesOn || miniMapOn || fallbackNavOn;
+                hudYieldReason = miniMapOn ? (hn.miniMapReason || 'minimap') : (lanesOn ? 'lanes' : (fallbackNavOn ? 'bmw_nav_fallback' : ''));
+            }
         }
         const isWazeNav = Boolean(
             hn && (hn.guide === 'WAZE' || (hn.show && hn.show.src === 'waze') || (hn.eta && hn.eta.src === 'waze'))
         );
         const blockWazeNav = Boolean(isWazeNav && s.wazeTurnEta !== true);
-        const showHud = wantHud && !hudYieldedToNav;
-        const showOwnHudNav = showHud && !wocHudOn && !blockWazeNav && hudNavMode !== 'yield_route' && hudNavMode !== 'keep' &&
-            Boolean(hn && hn.show);
+        const showHud = hudState.allowTelemetryOnHud && !hudYieldedToNav;
+        const canNavMode = hudState.hudMode === 'guidance_only' || (hudNavMode !== 'yield_route' && hudNavMode !== 'keep');
+        const showOwnHudNav = Boolean(
+            hudState.allowGuidanceOnHud && !hudYieldedToNav && !wocHudActive && !blockWazeNav && canNavMode &&
+            hn && hn.show
+        );
         // Full-width top-row street, highway shield & exit badge banner when active maneuver has any road/shield/exit
         const showHudRoad = Boolean(showOwnHudNav && hn && hn.show && (
             (hn.show.road && hn.show.road.length > 0) ||
             (hn.show.exitBadge && hn.show.exitBadge.length > 0) ||
             (Array.isArray(hn.show.shields) && hn.show.shields.length > 0)
         ));
-        const wocHudOverlay = Boolean(showHud && wocHudOn);
+        const wocHudOverlay = Boolean(showHud && wocHudActive);
 
         const hx = clamp(Number(s.hudNudgeX) || 0, -40, 40);
         const hy = clamp(Number(s.hudNudgeY) || 0, -40, 40);
@@ -1972,7 +1984,7 @@ class OverlayRenderer {
         const autoSafeBottom = Boolean(isBevCar || t.mdriveActive || legacyProfileCompat);
         const rawClusterProfile = safeMinimal ? 'safe_minimal' : (autoSafeBottom ? 'm_compat' : 'standard');
         const rawGearDisplay = s.gearDisplay === 'left_of_speed' ? 'below_speed' : (s.gearDisplay || 'below_speed');
-        const gearDisplay = isBevCar ? 'off' : ((autoSafeBottom && rawGearDisplay === 'next_to_d') ? 'below_speed' : rawGearDisplay);
+        const gearDisplay = isBevCar ? 'off' : rawGearDisplay;
         const gearFontScale = gearFontScaleOf(s.gearFontSize);
         const gearFont = s.speedFontStyle === 'oem' || s.speedFontStyle === 'num' ? 'num' : 'sport';
         const rightWidgetTextOutline = s.rightWidgetTextOutline !== false;
@@ -2030,43 +2042,12 @@ class OverlayRenderer {
         //     and displays a readable plain-English alert message on HUD Line 3.
         //   - Pressing BC dismisses the HUD alert AND immediately switches the Right-Wing Widget to the next enabled page.
         const media = t.media || null;
-        const curBcStep = (media && typeof media.bcStep === 'number') ? media.bcStep
-            : (media && typeof media.bcClicks === 'number' ? media.bcClicks : 0);
-        if (isCharging && !this._wasCharging) {
-            this._bcBase = curBcStep;
-        } else if (!isCharging && this._wasCharging) {
-            this._bcBase = 0;
-        }
-        this._wasCharging = isCharging;
-
         const rawAlert = model.previewAlert || (s.smartAlerts !== false ? (profile && profile.alert) : null);
-        const alertKey = rawAlert
-            ? (rawAlert.seq !== undefined ? ('P:' + rawAlert.seq) : ((rawAlert.id || 'a') + ':' + (rawAlert.severity || 'amber') + ':' + (rawAlert.corner || '')))
-            : '';
-        if (!alertKey) {
-            this._activeAlertKey = '';
-            this._alertDismissed = false;
-        } else if (alertKey !== this._activeAlertKey) {
-            this._activeAlertKey = alertKey;
-            this._alertBcBase = curBcStep;
-            this._alertDismissed = false;
-        } else if (!this._alertDismissed && curBcStep !== this._alertBcBase) {
-            this._alertDismissed = true;
-            this._bcBase = curBcStep;
-        }
-        const activeAlert = (rawAlert && !this._alertDismissed) ? rawAlert : null;
-        const rightWidgetPage = (!panelAllowed || isOuterOnlyMode || isPureNativeMode) ? 'off'
-            : (activeAlert ? 'tpms' : resolveRightWidgetPage(s, media, isCharging, this._bcBase));
-        const prevRightWidgetPage = this._lastRightWidgetPage;
-        const rightWidgetPageChanged = rightWidgetPage !== prevRightWidgetPage;
-        this._lastRightWidgetPage = rightWidgetPage;
-        const shouldBlankHide = rightWidgetPageChanged &&
-            (rightWidgetPage === 'off' || prevRightWidgetPage === 'off' || !prevRightWidgetPage);
-        if (shouldBlankHide) {
-            // Hide when entering or exiting the blank ('off') page so retained MEDIA pixels
-            // cannot flash before clear, without blinking off while cycling live BC pages.
-            this._setVisible('right_widget', false);
-        }
+        const rwState = this._stepRightWidgetState(s, media, isCharging, rawAlert, panelAllowed, isOuterOnlyMode, isPureNativeMode);
+        const activeAlert = rwState.activeAlert;
+        const rightWidgetPage = rwState.rightWidgetPage;
+        const prevRightWidgetPage = rwState.prevRightWidgetPage;
+        const rightWidgetPageChanged = rwState.rightWidgetPageChanged;
 
         let hero;
         let heroCol;
@@ -2262,9 +2243,15 @@ class OverlayRenderer {
         const showNativeMapYanosikBar = Boolean(allowNativeMapNav && renderYanAlert);
         const yanosikBarNudgeX = Number(s.yanosikBarNudgeX) || 0;
         const yanosikBarNudgeY = Number(s.yanosikBarNudgeY) || 0;
-        const hudYanosikEnabled = Boolean(yanosikEnabled && s.hudYanosik !== false);
-        const previewHudYanosik = Boolean(model && model.previewHudYanosik && !(hudYanosikEnabled && yanosikAlert));
-        const renderHudYanAlert = (hudYanosikEnabled ? yanosikAlert : null) || (previewHudYanosik ? {
+        const hudYanosikEnabled = Boolean(
+            yanosikEnabled && (hudState.hudMode === 'yanosik_only' || s.hudYanosik !== false)
+        );
+        const allowHudYanAlert = Boolean(hudState.allowYanosikOnHud && !hudCallYield && hudYanosikEnabled);
+        const allowHudYanPreview = Boolean(
+            hudState.wantHudTarget && !hudCallYield &&
+            model && model.previewHudYanosik && !(allowHudYanAlert && yanosikAlert)
+        );
+        const renderHudYanAlert = (allowHudYanAlert ? yanosikAlert : null) || (allowHudYanPreview ? {
             category: 'police',
             shortName: yanosikShortName('police', getLanguage()),
             distM: 1400,
@@ -2273,7 +2260,8 @@ class OverlayRenderer {
             mode: 'preview',
             src: 'yanosik',
         } : null);
-        const showHudYanosik = Boolean(showHud && renderHudYanAlert);
+        // Yanosik safety alerts on HUD must NOT yield to hudNavMode (yield_route / mini-map / lanes / Waze HUD).
+        const showHudYanosik = Boolean((allowHudYanAlert || allowHudYanPreview) && renderHudYanAlert);
         if (isWazeNav && this.log && typeof this.log.info === 'function') {
             const diag = {
                 guide: hn.guide || '',
@@ -2305,16 +2293,21 @@ class OverlayRenderer {
             )
         );
 
+        const showGearDigit = !isBevCar && gearDisplay === 'next_to_d' && inNormalD;
+
         this.lastSummary = {
             hero, heroCol, heroUnitCol, subText, subCol, subBolt, inNormalD, dGearText,
+            gearDisplay, rawGearDisplay, showGearDigit: Boolean(panelAllowed && showGearDigit), mdriveActive: Boolean(t.mdriveActive),
             isParked, isCharging, showBrakeRail, brakeHold,
             belowSpeedLine1, belowSpeedLine2, showBelowSpeed,
             iceChargeActive, iceChargeKw, iceChargeLit,
             panelAllowed, phoneCallYield, hudCallYield, wideMapGuardLeftMs,
+            hudMode: hudState.hudMode,
+            hudMapControl: hudState.hudMapControl,
             showHud, showHudMain, showOwnHudNav, showHudRoad, showHudHeadway, showHudYanosik, hudHeadwayMode,
             showHvSocGauge, showCabinTemp,
             showClusterSpeed, showClusterTurnCard, showClusterEtaPill, showNativeMapTurnCard, showNativeMapEtaPill,
-            yanosikEnabled, hudYanosikEnabled, yanosikAlert, previewYanosikBar, previewHudYanosik, showPanelYanosikBar, showNativeMapYanosikBar,
+            yanosikEnabled, hudYanosikEnabled, yanosikAlert, previewYanosikBar, previewHudYanosik: allowHudYanPreview, showPanelYanosikBar, showNativeMapYanosikBar,
             nativeMapZoomPct: this.nativeMapZoomPct, turnDistMeters,
             hostModeActive: this.hostModeActive,
             userMapMode: this.userMapMode,
@@ -2543,7 +2536,6 @@ class OverlayRenderer {
             }
 
             // 1b. Zone 2: Shift Position — freely movable gear_badge in below_speed mode, or GEAR_WIN-safe next_to_d
-            const showGearDigit = !autoSafeBottom && gearDisplay === 'next_to_d' && inNormalD;
             if (showGearDigit) {
                 const gdNx = clamp(gearNudgeX, 0, 120);
                 const gdNy = clamp(gearNudgeY, -12, 12);
@@ -2562,7 +2554,11 @@ class OverlayRenderer {
                 });
                 gdRect.x = Math.max(1461, gdRect.x);
                 const lGd = this._ensureOrLocal('gear_d', Object.assign({ target: 'panel', visible: true, z: 14 }, gdRect));
-                this._paintGearNextToD(lGd.cv, String(Math.round(t.gear)), 38, gearFont);
+                const gdKey = String(Math.round(t.gear)) + '|' + gearFont + '|' + gdRect.w + 'x' + gdRect.h;
+                if (gdKey !== lGd._renderedKey || (this.cr && !lGd.prevBuf)) {
+                    this._paintGearNextToD(lGd.cv, String(Math.round(t.gear)), 38, gearFont);
+                    lGd._renderedKey = gdKey;
+                }
                 this._setVisible('gear_d', true);
                 this._upload('gear_d');
             } else {
@@ -2687,127 +2683,22 @@ class OverlayRenderer {
             }
 
             // 1f. Zone 6: Right-Wing Charging / Media / Trip / TPMS Widget (LOCKED at calibrated chyiz v0.9.3 geometry)
-            if (rightWidgetPage !== 'off') {
-                const rwRect = {
-                    x: clamp(RIGHT_WIDGET_BASE.x + cx, 1232, 1256),
-                    y: clamp(RIGHT_WIDGET_BASE.y + cy, 86, 96),
-                    w: RIGHT_WIDGET_BASE.w,
-                    h: RIGHT_WIDGET_BASE.h,
-                };
-                const lRw = this._ensureOrLocal('right_widget', Object.assign({ target: 'panel', visible: !shouldBlankHide, z: 11 }, rwRect));
-                if (rightWidgetPage === 'charging') {
-                    const hvVKey = (typeof t.hvVolts === 'number' && isFinite(t.hvVolts)) ? Math.round(t.hvVolts) : -1;
-                    const battTKey = (typeof t.battTempC === 'number' && isFinite(t.battTempC)) ? Math.round(t.battTempC) : -99;
-                    const rwKey = 'C|' + getLanguage() + '|' + [
-                        chg ? chg.finishTimeText : '--:--',
-                        chg ? chg.remainText : '',
-                        chg && chg.plugLocked ? 1 : 0,
-                        chg && chg.preconActive ? 1 : 0,
-                        hvVKey,
-                        battTKey,
-                        units.tempUnit,
-                    ].join('|');
-                    if (rightWidgetPageChanged || rwKey !== this.lastRightWidgetKey || !lRw.prevBuf) {
-                        this._paintRightCharging(lRw.cv, chg, t, units);
-                        this.lastRightWidgetKey = rwKey;
-                    }
-                } else if (rightWidgetPage === 'media') {
-                    const remKey = media && typeof media.remainSec === 'number' ? Math.ceil(media.remainSec) : -1;
-                    const totKey = media && typeof media.totalSec === 'number' ? Math.floor(media.totalSec) : -1;
-                    const tElapsed = media ? Math.max(0, now - (media.titleSinceMs || media.trackSinceMs || 0)) : 0;
-                    const titleInfo = (media && media.active && media.title)
-                        ? computeTitleMarquee(lRw.cv, media.title, 392, [38, 35, 32], 32, tElapsed)
-                        : null;
-                    this.mediaMarqueeActive = Boolean(titleInfo && titleInfo.scrolling && media.playing !== false);
-                    const offKey = titleInfo ? (titleInfo.scrolling ? Math.round(titleInfo.offsetPx / 2) : 0) : 0;
-                    const rwKey = 'M|' + getLanguage() + '|' + rwRect.x + ',' + rwRect.y + '|' + (showMediaBackdrop ? 1 : 0) + '|' + (s.mediaShowAlbum === true ? 1 : 0) + '|' + (rightWidgetTextOutline ? 1 : 0) + '|' + (media
-                        ? [media.active ? 1 : 0, media.playing ? 1 : 0, media.title, media.artist, media.album || '', media.coverRev,
-                            media.cover && media.cover.id ? media.cover.id : '',
-                            offKey, remKey, totKey].join('|')
-                        : 'none');
-                    if (rightWidgetPageChanged || rwKey !== this.lastRightWidgetKey || !lRw.prevBuf) {
-                        this._paintRightMedia(lRw.cv, media, titleInfo, rwRect.x, rwRect.y, showMediaBackdrop, rightWidgetTextOutline, s.mediaShowAlbum === true);
-                        this.lastRightWidgetKey = rwKey;
-                    }
-                    this._lastMediaCtx = { rwRect, showMediaBackdrop, page: rightWidgetPage, panelAllowed: true };
-                } else if (rightWidgetPage === 'tpms') {
-                    this.mediaMarqueeActive = false;
-                    const tp = (rawAlert && rawAlert.previewTpms) || t.tpms || {};
-                    const cKey = ['FL', 'FR', 'RL', 'RR'].map((c) => {
-                        const it = tp[c];
-                        if (!it) return '-';
-                        const pb = typeof it.pressureBar === 'number' ? Math.round(it.pressureBar * 20) : -1;
-                        const tc = typeof it.tempC === 'number' ? Math.round(it.tempC) : -99;
-                        return pb + ':' + tc;
-                    }).join(',');
-                    const rwKey = 'P|' + getLanguage() + '|' + [
-                        units.pressUnit, units.tempUnit, cKey,
-                        rawAlert ? [rawAlert.id, rawAlert.severity, rawAlert.title || rawAlert.label, rawAlert.heroVal || '', rawAlert.detail || ''].join(':') : 'ok',
-                        Math.round(t.oilTempC || -99), Math.round(t.coolantTempC || -99),
-                        typeof t.v12 === 'number' ? t.v12.toFixed(1) : '--',
-                        typeof t.soc12 === 'number' ? Math.round(t.soc12) : -1,
-                    ].join('|');
-                    if (rightWidgetPageChanged || rwKey !== this.lastRightWidgetKey || !lRw.prevBuf) {
-                        this._paintRightTpmsAlerts(lRw.cv, t, rawAlert, units);
-                        this.lastRightWidgetKey = rwKey;
-                    }
-                } else {
-                    this.mediaMarqueeActive = false;
-                    const rwKey = rightWidgetPage === 'fuel'
-                        ? 'F|' + getLanguage() + '|' + [
-                            units.system, units.fuelEffUnit,
-                            s.efficiencyWidgetStyle === 'simple' ? 'simple' : 'oem',
-                            Math.round((t.bcFuelLPer100km || -1) * 10),
-                            Math.round((eff && eff.tripAvgFuelL100 || -1) * 10),
-                            Math.round((eff && eff.fuelInstLPer100km || -1) * 10), eff && eff.isDfco ? 1 : 0,
-                            isFuelCardCharging(t, eff, profile) ? 1 : 0,
-                            rightWidgetTextOutline ? 1 : 0,
-                        ].join('|')
-                        : 'T|' + getLanguage() + '|' + [
-                        units.distUnit,
-                        Math.round(t.erangeKm || -1), Math.round(t.frangeKm || -1),
-                        Math.round((t.tripDistKm || -1) * 10), t.tripMinutes || -1,
-                        t.tripMode || '',
-                        Math.round((t.odoKm || -1) * 10),
-                        s.efficiencyWidgetStyle === 'simple' ? 'simple' : 'oem',
-                        Math.round((t.avgFuelL100 || t.bcFuelLPer100km || -1) * 10),
-                        Math.round((t.avgEvKmPerKwh || -1) * 10),
-                        odoFontScale,
-                        rightWidgetTextOutline ? 1 : 0,
-                    ].join('|');
-                    const oemFuel = rightWidgetPage === 'fuel' && s.efficiencyWidgetStyle !== 'simple';
-                    // Advance smoothing every tick so the bar target stays continuous.
-                    const effSmooth = oemFuel ? this._smoothTripEfficiency(eff, profile, now) : null;
-                    if (oemFuel) this._lastEffCtx = { t, profile, units, eff: effSmooth };
-                    else { this._lastEffCtx = null; this.effBarAnimating = false; }
-                    if (rightWidgetPageChanged || rwKey !== this.lastRightWidgetKey || !lRw.prevBuf || (oemFuel && this.effBarAnimating)) {
-                        if (rightWidgetPage === 'fuel') {
-                            if (!oemFuel) this._paintRightFuel(lRw.cv, t, units, eff, rightWidgetTextOutline, profile);
-                            else this._paintRightTrip(lRw.cv, t, null, profile, units, effSmooth);
-                        } else this._paintRightTripSimple(lRw.cv, t, units, rightWidgetTextOutline, odoFontScale);
-                        this.lastRightWidgetKey = rwKey;
-                    }
-                }
-                // Upload synchronously (full frame on page switch so old page pixels are replaced
-                // atomically without hiding), then ensure the layer is visible.
-                this._upload('right_widget', rightWidgetPageChanged);
-                this._setVisible('right_widget', true);
-            } else {
-                this.mediaMarqueeActive = false;
-                this._setVisible('right_widget', false);
-                if (rightWidgetPageChanged) {
-                    // BLANK is an actual transparent frame. Clear both the local
-                    // canvas and the host image while the layer stays hidden, so
-                    // no retained MEDIA pixels can flash on the next BC page.
-                    const lRw = this.layers.right_widget;
-                    if (lRw) {
-                        lRw.cv.clear(COL.clear);
-                        this._upload('right_widget', true);
-                    }
-                    this.lastRightWidgetKey = '';
-                }
-            }
+            const rwRect = {
+                x: clamp(RIGHT_WIDGET_BASE.x + cx, 1232, 1256),
+                y: clamp(RIGHT_WIDGET_BASE.y + cy, 86, 96),
+                w: RIGHT_WIDGET_BASE.w,
+                h: RIGHT_WIDGET_BASE.h,
+            };
+            this._lastRightCtx = {
+                t, units, profile, eff, chg, isCharging, rawAlert, rwRect,
+                panelAllowed, isOuterOnlyMode, isPureNativeMode,
+            };
+            this._renderRightWidgetLayer(rwState, this._lastRightCtx, media, s, now);
         } else {
+            this._lastRightCtx = {
+                t, units, profile, eff, chg, isCharging, rawAlert, rwRect: RIGHT_WIDGET_BASE,
+                panelAllowed: false, isOuterOnlyMode, isPureNativeMode,
+            };
             this.mediaMarqueeActive = false;
             PANEL_ALL_LAYERS.forEach((n) => this._setVisible(n, false));
             this._setSpeedGpuVisible(false);
@@ -2878,13 +2769,26 @@ class OverlayRenderer {
             const hyX = clamp(HUD_YANOSIK_BASE.x + hx + hudYanosikNudge.x, 120, 680 - HUD_YANOSIK_BASE.w);
             const hyY = clamp(HUD_YANOSIK_BASE.y + hy + hudYanosikNudge.y, 100, 380 - HUD_YANOSIK_BASE.h);
             const lHudYan = this._ensureOrLocal('hud_yanosik', {
-                target: 'hud', klass: 'overlay', x: hyX, y: hyY, w: HUD_YANOSIK_BASE.w, h: HUD_YANOSIK_BASE.h, visible: true, z: 15,
+                target: 'hud', klass: 'overlay', contend: true, x: hyX, y: hyY, w: HUD_YANOSIK_BASE.w, h: HUD_YANOSIK_BASE.h, visible: true, z: 15,
             });
             const lang = getLanguage();
             const hyParts = yanosikHudTextParts(renderHudYanAlert, lang);
-            const hyk = [renderHudYanAlert.category, hyParts ? hyParts.text : '', lang, HUD_YANOSIK_BASE.w, HUD_YANOSIK_BASE.h].join('|');
+            const roadX = clamp(HUD_ROAD_BASE.x + hx, 120, 680 - HUD_ROAD_W);
+            const overlapsRoad = Boolean(
+                showHudRoad &&
+                hyX < roadX + HUD_ROAD_W && hyX + HUD_YANOSIK_BASE.w > roadX &&
+                hyY < hudTopY + HUD_ROAD_H && hyY + HUD_YANOSIK_BASE.h > hudTopY
+            );
+            const hyk = [
+                renderHudYanAlert.category,
+                hyParts ? hyParts.text : '',
+                lang,
+                HUD_YANOSIK_BASE.w,
+                HUD_YANOSIK_BASE.h,
+                overlapsRoad ? 'bg' : 'clear',
+            ].join('|');
             if (hyk !== lHudYan._renderedKey || (this.cr && !lHudYan.prevBuf)) {
-                this._paintHudYanosik(lHudYan.cv, renderHudYanAlert, lang);
+                this._paintHudYanosik(lHudYan.cv, renderHudYanAlert, lang, { overlapsRoad });
                 lHudYan._renderedKey = hyk;
             }
             this.lastSummary.hudYanosikRect = { x: hyX, y: hyY, w: HUD_YANOSIK_BASE.w, h: HUD_YANOSIK_BASE.h };
@@ -3055,7 +2959,10 @@ class OverlayRenderer {
         const l = this._ensureOrLocal(name, Object.assign({ visible: true }, layerOpts, layerRect));
         if (!l) return null;
         const box = { x: clamp(bar.x - layerX, 0, Math.max(0, layerW - bar.w)), y: 0, w: bar.w, h: bar.h };
-        const key = [alert.category, formatYanosikDistance(alert.distM, lang), lang, plate, box.x, bar.w, bar.h].join('|');
+        const secTag = alert.category === 'section_control'
+            ? ('|' + (typeof alert.speedLimitKmh === 'number' && isFinite(alert.speedLimitKmh) && alert.speedLimitKmh > 0 ? Math.round(alert.speedLimitKmh) : 0) + (alert.sectionInProgress ? '|active' : '|wait'))
+            : '';
+        const key = [alert.category, formatYanosikDistance(alert.distM, lang), lang, plate, box.x, bar.w, bar.h].join('|') + secTag;
         if (key !== l._renderedKey || (this.cr && !l.prevBuf)) {
             this._paintYanosikAlertBar(l.cv, alert, { scale, plate, lang, box });
             l._renderedKey = key;
@@ -3353,6 +3260,298 @@ class OverlayRenderer {
      *   - Album art and centered metadata on a transparent cluster background
      *   - Quiet white/gray typography with elapsed time and a thin red progress line
      */
+    _stepRightWidgetState(s, media, isCharging, rawAlert, panelAllowed, isOuterOnlyMode, isPureNativeMode) {
+        const curBcStep = (media && typeof media.bcStep === 'number') ? media.bcStep
+            : (media && typeof media.bcClicks === 'number' ? media.bcClicks : 0);
+        if (isCharging && !this._wasCharging) {
+            this._bcBase = curBcStep;
+        } else if (!isCharging && this._wasCharging) {
+            this._bcBase = 0;
+        }
+        this._wasCharging = isCharging;
+
+        const alertKey = rawAlert
+            ? (rawAlert.seq !== undefined ? ('P:' + rawAlert.seq) : ((rawAlert.id || 'a') + ':' + (rawAlert.severity || 'amber') + ':' + (rawAlert.corner || '')))
+            : '';
+        if (!alertKey) {
+            this._activeAlertKey = '';
+            this._alertDismissed = false;
+        } else if (alertKey !== this._activeAlertKey) {
+            this._activeAlertKey = alertKey;
+            this._alertBcBase = curBcStep;
+            this._alertDismissed = false;
+        } else if (!this._alertDismissed && curBcStep !== this._alertBcBase) {
+            this._alertDismissed = true;
+            this._bcBase = curBcStep;
+        }
+        const activeAlert = (rawAlert && !this._alertDismissed) ? rawAlert : null;
+        const rightWidgetPage = (!panelAllowed || isOuterOnlyMode || isPureNativeMode) ? 'off'
+            : (activeAlert ? 'tpms' : resolveRightWidgetPage(s, media, isCharging, this._bcBase));
+        const prevRightWidgetPage = this._lastRightWidgetPage;
+        const rightWidgetPageChanged = rightWidgetPage !== prevRightWidgetPage;
+        this._lastRightWidgetPage = rightWidgetPage;
+        const shouldBlankHide = rightWidgetPageChanged &&
+            (rightWidgetPage === 'off' || prevRightWidgetPage === 'off' || !prevRightWidgetPage);
+        if (shouldBlankHide) {
+            this._setVisible('right_widget', false);
+        }
+        return { activeAlert, rightWidgetPage, prevRightWidgetPage, rightWidgetPageChanged, shouldBlankHide };
+    }
+
+    _renderRightWidgetLayer(rwState, ctx, media, s, now) {
+        const rightWidgetPage = rwState.rightWidgetPage;
+        const prevRightWidgetPage = rwState.prevRightWidgetPage;
+        const rightWidgetPageChanged = rwState.rightWidgetPageChanged;
+        const activeAlert = rwState.activeAlert;
+        const shouldBlankHide = rwState.shouldBlankHide;
+
+        if (rightWidgetPage === 'off') {
+            this.mediaMarqueeActive = false;
+            this.effBarAnimating = false;
+            this._lastEffCtx = null;
+            this._setVisible('right_widget', false);
+            if (rightWidgetPageChanged) {
+                const lRw = this.layers.right_widget;
+                if (lRw) {
+                    lRw.cv.clear(COL.clear);
+                    this._upload('right_widget', true);
+                }
+                this.lastRightWidgetKey = '';
+            }
+            return;
+        }
+
+        const t = ctx.t || {};
+        const units = ctx.units || {};
+        const profile = ctx.profile || {};
+        const eff = ctx.eff || {};
+        const chg = ctx.chg;
+        const rwRect = ctx.rwRect || RIGHT_WIDGET_BASE;
+        const showMediaBackdrop = s.mediaBackdrop !== false;
+        const rightWidgetTextOutline = s.rightWidgetTextOutline !== false;
+        const odoFontScale = odoFontScaleOf(s.odoFontSize);
+        const lRw = this._ensureOrLocal('right_widget', Object.assign({ target: 'panel', visible: !shouldBlankHide, z: 11 }, rwRect));
+        if (!lRw) return;
+
+        let rwKey = '';
+        let oemFuel = false;
+        let effSmooth = null;
+        let titleInfo = null;
+        if (rightWidgetPage === 'charging') {
+            this.mediaMarqueeActive = false;
+            this.effBarAnimating = false;
+            this._lastEffCtx = null;
+            const hvVKey = (typeof t.hvVolts === 'number' && isFinite(t.hvVolts)) ? Math.round(t.hvVolts) : -1;
+            const battTKey = (typeof t.battTempC === 'number' && isFinite(t.battTempC)) ? Math.round(t.battTempC) : -99;
+            rwKey = 'C|' + getLanguage() + '|' + [
+                chg ? chg.finishTimeText : '--:--',
+                chg ? chg.remainText : '',
+                chg && chg.plugLocked ? 1 : 0,
+                chg && chg.preconActive ? 1 : 0,
+                hvVKey, battTKey, units.tempUnit,
+            ].join('|');
+        } else if (rightWidgetPage === 'media') {
+            this.effBarAnimating = false;
+            this._lastEffCtx = null;
+            const spec = this._buildMediaRenderSpec(lRw.cv, media, s, now, rwRect, showMediaBackdrop, rightWidgetTextOutline);
+            this.mediaMarqueeActive = spec.marqueeActive;
+            titleInfo = spec.titleInfo;
+            rwKey = spec.rwKey;
+            this._lastMediaCtx = { rwRect, showMediaBackdrop, page: rightWidgetPage, panelAllowed: true };
+        } else if (rightWidgetPage === 'tpms') {
+            this.mediaMarqueeActive = false;
+            this.effBarAnimating = false;
+            this._lastEffCtx = null;
+            const tp = (activeAlert && activeAlert.previewTpms) || t.tpms || {};
+            const cKey = ['FL', 'FR', 'RL', 'RR'].map((c) => {
+                const it = tp[c];
+                if (!it) return '-';
+                const pb = typeof it.pressureBar === 'number' ? Math.round(it.pressureBar * 20) : -1;
+                const tc = typeof it.tempC === 'number' ? Math.round(it.tempC) : -99;
+                return pb + ':' + tc;
+            }).join(',');
+            rwKey = 'P|' + getLanguage() + '|' + [
+                units.pressUnit, units.tempUnit, cKey,
+                activeAlert ? [activeAlert.id, activeAlert.severity, activeAlert.corner || '', activeAlert.title || activeAlert.label, activeAlert.heroVal || '', activeAlert.detail || '', activeAlert.advice || ''].join(':') : 'ok',
+                Math.round(t.oilTempC || -99), Math.round(t.coolantTempC || -99),
+                typeof t.v12 === 'number' ? t.v12.toFixed(1) : '--',
+                typeof t.soc12 === 'number' ? Math.round(t.soc12) : -1,
+            ].join('|');
+        } else {
+            this.mediaMarqueeActive = false;
+            oemFuel = rightWidgetPage === 'fuel' && s.efficiencyWidgetStyle !== 'simple';
+            if (rightWidgetPage === 'fuel') {
+                rwKey = 'F|' + getLanguage() + '|' + [
+                    units.system, units.fuelEffUnit, units.evEffUnit,
+                    oemFuel ? 'oem' : 'simple',
+                    profile.vehicleType || '',
+                    t.bcResetLabel || '',
+                    Math.round((t.bcFuelLPer100km || -1) * 10),
+                    Math.round((eff && eff.tripAvgFuelL100 || -1) * 10),
+                    Math.round((eff && eff.fuelInstLPer100km || -1) * 10),
+                    Math.round((eff && eff.evKmPerKwh || -1) * 10),
+                    Math.round((t.avgEvKmPerKwh || -1) * 10),
+                    Math.round((t.hvKw || 0) * 10),
+                    eff && eff.isDfco ? 1 : 0,
+                    isFuelCardCharging(t, eff, profile) ? 1 : 0,
+                    rightWidgetTextOutline ? 1 : 0,
+                ].join('|');
+                effSmooth = oemFuel ? this._smoothTripEfficiency(eff, profile, now) : null;
+                if (oemFuel) this._lastEffCtx = { t, profile, units, eff: effSmooth };
+                else { this._lastEffCtx = null; this.effBarAnimating = false; }
+            } else {
+                this._lastEffCtx = null;
+                this.effBarAnimating = false;
+                rwKey = 'T|' + getLanguage() + '|' + [
+                    units.distUnit,
+                    Math.round(t.erangeKm || -1), Math.round(t.frangeKm || -1),
+                    Math.round((t.tripDistKm || -1) * 10), t.tripMinutes || -1,
+                    t.tripMode || '',
+                    Math.round((t.odoKm || -1) * 10),
+                    s.efficiencyWidgetStyle === 'simple' ? 'simple' : 'oem',
+                    Math.round((t.avgFuelL100 || t.bcFuelLPer100km || -1) * 10),
+                    Math.round((t.avgEvKmPerKwh || -1) * 10),
+                    odoFontScale,
+                    rightWidgetTextOutline ? 1 : 0,
+                ].join('|');
+            }
+        }
+
+        const needPaint = rightWidgetPageChanged || rwKey !== this.lastRightWidgetKey || !lRw.prevBuf || (oemFuel && this.effBarAnimating);
+        if (needPaint) {
+            const cached = !(oemFuel && this.effBarAnimating) && this._rwPageRenderCache[rightWidgetPage];
+            if (cached && cached.key === rwKey && cached.w === lRw.cv.w && cached.h === lRw.cv.h && cached.buf.length === lRw.cv.d.length) {
+                cached.buf.copy(lRw.cv.d);
+            } else {
+                if (rightWidgetPage === 'charging') this._paintRightCharging(lRw.cv, chg, t, units);
+                else if (rightWidgetPage === 'media') this._paintRightMedia(lRw.cv, media, titleInfo, rwRect.x, rwRect.y, showMediaBackdrop, rightWidgetTextOutline, s.mediaShowAlbum === true);
+                else if (rightWidgetPage === 'tpms') this._paintRightTpmsAlerts(lRw.cv, t, activeAlert, units);
+                else if (rightWidgetPage === 'fuel') {
+                    if (!oemFuel) this._paintRightFuel(lRw.cv, t, units, eff, rightWidgetTextOutline, profile);
+                    else this._paintRightTrip(lRw.cv, t, null, profile, units, effSmooth);
+                } else {
+                    this._paintRightTripSimple(lRw.cv, t, units, rightWidgetTextOutline, odoFontScale);
+                }
+                if (!(oemFuel && this.effBarAnimating) && rightWidgetPage !== 'media') {
+                    this._rwPageRenderCache[rightWidgetPage] = { key: rwKey, w: lRw.cv.w, h: lRw.cv.h, buf: Buffer.from(lRw.cv.d) };
+                }
+            }
+            this.lastRightWidgetKey = rwKey;
+        }
+        // Dirty-rect upload across live pages sends ~30-60% of the canvas instead of all 1.11 MB;
+        // full-frame upload is reserved for first mount / waking from 'off'.
+        const useWhole = Boolean(rightWidgetPageChanged && (!lRw.prevBuf || prevRightWidgetPage === 'off' || !prevRightWidgetPage));
+        this._upload('right_widget', useWhole);
+        this._setVisible('right_widget', true);
+    }
+
+    /**
+     * Ultra-low-latency right_widget switch on BC button press (~1 ms on MGU):
+     * uses the last cached telemetry/profile snapshot without re-running full
+     * file/signal polling or repainting unrelated cluster/HUD layers.
+     */
+    renderRightWidgetFast(mediaSnap, settingsObj, nowMs) {
+        const ctx = this._lastRightCtx;
+        if (!ctx || !ctx.panelAllowed || ctx.isOuterOnlyMode || ctx.isPureNativeMode || !this.lastSummary || !this.lastSummary.panelAllowed) {
+            return false;
+        }
+        const s = settingsObj || {};
+        if (s.enabled === false) return false;
+        const now = typeof nowMs === 'number' && isFinite(nowMs) ? nowMs : Date.now();
+        const media = mediaSnap || null;
+        const rwState = this._stepRightWidgetState(s, media, ctx.isCharging, ctx.rawAlert, ctx.panelAllowed, ctx.isOuterOnlyMode, ctx.isPureNativeMode);
+        this._renderRightWidgetLayer(rwState, ctx, media, s, now);
+        this.lastSummary.rightWidgetPage = rwState.rightWidgetPage;
+        this.lastSummary.activeAlert = rwState.activeAlert;
+        this.lastSummary.alertDismissed = this._alertDismissed;
+        return true;
+    }
+
+    _paintWingBgCached(cv, cx, cy, glowRgb, glowAlpha, opts) {
+        const rgb = glowRgb || [56, 178, 246];
+        const oKey = opts ? JSON.stringify(opts) : '';
+        const key = [cv.w, cv.h, cx, cy, rgb[0], rgb[1], rgb[2], glowAlpha, oKey].join('|');
+        let entry = this._wingBgCache[key];
+        if (!entry || entry.buf.length !== cv.d.length) {
+            const bgCv = new Canvas(cv.w, cv.h);
+            paintWingContrastBackdrop(bgCv, cx, cy, rgb, glowAlpha, opts);
+            const keys = Object.keys(this._wingBgCache);
+            if (keys.length >= 6) delete this._wingBgCache[keys[0]];
+            entry = { key, buf: Buffer.from(bgCv.d) };
+            this._wingBgCache[key] = entry;
+        }
+        entry.buf.copy(cv.d);
+    }
+
+    _paintRadialGlowCached(cv, cx, cy, radius, rgb, peakAlpha) {
+        const c = rgb || [56, 178, 246];
+        const key = [cv.w, cv.h, cx, cy, radius, c[0], c[1], c[2], peakAlpha].join('|');
+        let entry = this._radialGlowCache[key];
+        if (!entry || entry.buf.length !== cv.d.length) {
+            const gCv = new Canvas(cv.w, cv.h);
+            paintRadialGlow(gCv, cx, cy, radius, c, peakAlpha);
+            const keys = Object.keys(this._radialGlowCache);
+            if (keys.length >= 6) delete this._radialGlowCache[keys[0]];
+            entry = { key, buf: Buffer.from(gCv.d) };
+            this._radialGlowCache[key] = entry;
+        }
+        entry.buf.copy(cv.d);
+    }
+
+    _buildMediaRenderSpec(cv, media, s, nowMs, rwRect, showMediaBackdrop, rightWidgetTextOutline) {
+        const remKey = media && typeof media.remainSec === 'number' ? Math.ceil(media.remainSec) : -1;
+        const totKey = media && typeof media.totalSec === 'number' ? Math.floor(media.totalSec) : -1;
+        const tElapsed = media ? Math.max(0, nowMs - (media.titleSinceMs || media.trackSinceMs || 0)) : 0;
+        const titleInfo = (media && media.active && media.title)
+            ? computeTitleMarquee(cv, media.title, 392, [38, 35, 32], 32, tElapsed)
+            : null;
+        const marqueeActive = Boolean(titleInfo && titleInfo.scrolling && media.playing !== false);
+        const subRawOff = titleInfo
+            ? (typeof titleInfo.rawOffsetPx === 'number' ? titleInfo.rawOffsetPx : (titleInfo.offsetPx || 0))
+            : 0;
+        // Half-pixel precision keeps slow scrolling silky smooth while caching exact holds at 0 / overflow.
+        const offKey = (titleInfo && titleInfo.scrolling) ? Math.round(subRawOff * 2) : 0;
+        const rwKey = 'M|' + getLanguage() + '|' + rwRect.x + ',' + rwRect.y + '|' + (showMediaBackdrop ? 1 : 0) + '|' + (s.mediaShowAlbum === true ? 1 : 0) + '|' + (rightWidgetTextOutline ? 1 : 0) + '|' + (media
+            ? [media.active ? 1 : 0, media.playing ? 1 : 0, media.title, media.artist, media.album || '', media.coverRev,
+                media.cover && media.cover.id ? media.cover.id : '',
+                offKey, remKey, totKey].join('|')
+            : 'none');
+        return { titleInfo, marqueeActive, rwKey };
+    }
+
+    _getMarqueePremulCache(tInfo, outlineOn, stripW, stripH, stripBaseY) {
+        const padL = 4;
+        const srcW = Math.max(stripW + 4, Math.ceil(tInfo.textW) + padL + 20);
+        const key = [tInfo.text, tInfo.size, outlineOn ? 1 : 0, srcW, stripH, stripBaseY].join('\0');
+        const c = this._marqueeTextCache;
+        if (c && c.key === key) return c;
+
+        const srcCv = new Canvas(srcW, stripH);
+        srcCv.clear(COL.clear);
+        if (outlineOn) drawTextSubtleBlackOutline(srcCv, tInfo.text, padL, stripBaseY, tInfo.size, '#f0f1f2', { font: 'bold', align: 'left' });
+        else srcCv.text(tInfo.text, padL, stripBaseY, tInfo.size, '#f0f1f2', { font: 'bold', align: 'left' });
+
+        // Pre-multiply RGB by alpha once so horizontal subpixel interpolation never creates dark haloes.
+        const raw = srcCv.d;
+        const premul = Buffer.allocUnsafe(raw.length);
+        for (let i = 0; i < raw.length; i += 4) {
+            const a = raw[i + 3];
+            if (a === 0) {
+                premul[i] = 0; premul[i + 1] = 0; premul[i + 2] = 0; premul[i + 3] = 0;
+            } else if (a === 255) {
+                premul[i] = raw[i]; premul[i + 1] = raw[i + 1]; premul[i + 2] = raw[i + 2]; premul[i + 3] = 255;
+            } else {
+                premul[i] = Math.round(raw[i] * a / 255);
+                premul[i + 1] = Math.round(raw[i + 1] * a / 255);
+                premul[i + 2] = Math.round(raw[i + 2] * a / 255);
+                premul[i + 3] = a;
+            }
+        }
+        const entry = { key, w: srcW, h: stripH, premul };
+        this._marqueeTextCache = entry;
+        return entry;
+    }
+
     _drawMarqueeTitle(cv, tInfo, centerX, baselineY, maxW, outlineOn) {
         if (!tInfo || !tInfo.text) return;
         if (!tInfo.scrolling) {
@@ -3362,37 +3561,20 @@ class OverlayRenderer {
         }
         const stripW = maxW + 8;
         const stripH = 56;
-        if (!this._marqueeCv || this._marqueeCv.w !== stripW || this._marqueeCv.h !== stripH) {
-            this._marqueeCv = new Canvas(stripW, stripH);
-        }
-        const strip = this._marqueeCv;
-        strip.clear(COL.clear);
         const stripBaseY = 42;
-        if (outlineOn) drawTextSubtleBlackOutline(strip, tInfo.text, 4 - tInfo.offsetPx, stripBaseY, tInfo.size, '#f0f1f2', { font: 'bold', align: 'left' });
-        else strip.text(tInfo.text, 4 - tInfo.offsetPx, stripBaseY, tInfo.size, '#f0f1f2', { font: 'bold', align: 'left' });
+        const src = this._getMarqueePremulCache(tInfo, outlineOn, stripW, stripH, stripBaseY);
+        const pre = src.premul;
+        const srcW = src.w;
 
-        // Soft 14px horizontal alpha fade on clipped edges
+        const rawOff = typeof tInfo.rawOffsetPx === 'number' ? tInfo.rawOffsetPx : (tInfo.offsetPx || 0);
+        const clampedOff = Math.max(0, Math.min(tInfo.overflow, Math.round(rawOff * 2) / 2));
+        const intOff = Math.floor(clampedOff);
+        const w1 = Math.round((clampedOff - intOff) * 256);
+        const w0 = 256 - w1;
+
         const fadeW = 14;
-        const fadeLeft = tInfo.offsetPx > 2;
-        const fadeRight = tInfo.offsetPx < (tInfo.overflow - 2);
-        const sd = strip.d;
-        if (fadeLeft || fadeRight) {
-            for (let y = 0; y < stripH; y++) {
-                const rowOff = y * stripW * 4;
-                if (fadeLeft) {
-                    for (let x = 0; x < fadeW; x++) {
-                        const aIdx = rowOff + x * 4 + 3;
-                        if (sd[aIdx] > 0) sd[aIdx] = Math.round(sd[aIdx] * (x / fadeW));
-                    }
-                }
-                if (fadeRight) {
-                    for (let x = stripW - fadeW; x < stripW; x++) {
-                        const aIdx = rowOff + x * 4 + 3;
-                        if (sd[aIdx] > 0) sd[aIdx] = Math.round(sd[aIdx] * ((stripW - 1 - x) / fadeW));
-                    }
-                }
-            }
-        }
+        const leftMix = clamp(clampedOff / 6, 0, 1);
+        const rightMix = clamp((tInfo.overflow - clampedOff) / 6, 0, 1);
 
         const dstX0 = centerX - Math.round(stripW / 2);
         const dstY0 = baselineY - stripBaseY;
@@ -3400,28 +3582,66 @@ class OverlayRenderer {
         for (let y = 0; y < stripH; y++) {
             const dy = dstY0 + y;
             if (dy < 0 || dy >= cv.h) continue;
-            const sRow = y * stripW * 4;
+            const sRow = y * srcW * 4;
             const dRow = dy * cv.w * 4;
             for (let x = 0; x < stripW; x++) {
                 const dx = dstX0 + x;
                 if (dx < 0 || dx >= cv.w) continue;
-                const si = sRow + x * 4;
-                const sa = sd[si + 3];
-                if (sa === 0) continue;
-                const di = dRow + dx * 4;
-                if (sa === 255 || dd[di + 3] === 0) {
-                    dd[di] = sd[si];
-                    dd[di + 1] = sd[si + 1];
-                    dd[di + 2] = sd[si + 2];
-                    dd[di + 3] = sa;
+                const sx0 = intOff + x;
+                if (sx0 < 0 || sx0 >= srcW) continue;
+                const i0 = sRow + sx0 * 4;
+                let pr, pg, pb, pa;
+                if (w1 === 0 || sx0 + 1 >= srcW) {
+                    pa = pre[i0 + 3];
+                    if (pa === 0) continue;
+                    pr = pre[i0]; pg = pre[i0 + 1]; pb = pre[i0 + 2];
                 } else {
-                    const a = sa / 255;
-                    const da = dd[di + 3] / 255;
-                    const outA = a + da * (1 - a);
+                    const i1 = i0 + 4;
+                    const a0 = pre[i0 + 3];
+                    const a1 = pre[i1 + 3];
+                    if (a0 === 0 && a1 === 0) continue;
+                    pa = (a0 * w0 + a1 * w1) >> 8;
+                    if (pa === 0) continue;
+                    pr = (pre[i0] * w0 + pre[i1] * w1) >> 8;
+                    pg = (pre[i0 + 1] * w0 + pre[i1 + 1] * w1) >> 8;
+                    pb = (pre[i0 + 2] * w0 + pre[i1 + 2] * w1) >> 8;
+                }
+
+                let fade = 1;
+                if (leftMix > 0 && x < fadeW) {
+                    fade *= 1 - leftMix * (1 - x / fadeW);
+                }
+                if (rightMix > 0 && x >= stripW - fadeW) {
+                    fade *= 1 - rightMix * (1 - (stripW - 1 - x) / fadeW);
+                }
+                if (fade < 1) {
+                    pa = Math.round(pa * fade);
+                    if (pa === 0) continue;
+                    pr = Math.round(pr * fade);
+                    pg = Math.round(pg * fade);
+                    pb = Math.round(pb * fade);
+                }
+
+                const di = dRow + dx * 4;
+                const daByte = dd[di + 3];
+                if (pa === 255) {
+                    dd[di] = pr; dd[di + 1] = pg; dd[di + 2] = pb; dd[di + 3] = 255;
+                } else if (daByte === 0) {
+                    const inv = 255 / pa;
+                    dd[di] = Math.min(255, Math.round(pr * inv));
+                    dd[di + 1] = Math.min(255, Math.round(pg * inv));
+                    dd[di + 2] = Math.min(255, Math.round(pb * inv));
+                    dd[di + 3] = pa;
+                } else {
+                    const sa = pa / 255;
+                    const da = daByte / 255;
+                    const oneMinusSa = 1 - sa;
+                    const outA = sa + da * oneMinusSa;
                     if (outA > 0) {
-                        dd[di] = Math.round((sd[si] * a + dd[di] * da * (1 - a)) / outA);
-                        dd[di + 1] = Math.round((sd[si + 1] * a + dd[di + 1] * da * (1 - a)) / outA);
-                        dd[di + 2] = Math.round((sd[si + 2] * a + dd[di + 2] * da * (1 - a)) / outA);
+                        const invOut = 1 / outA;
+                        dd[di] = Math.min(255, Math.round((pr + dd[di] * da * oneMinusSa) * invOut));
+                        dd[di + 1] = Math.min(255, Math.round((pg + dd[di + 1] * da * oneMinusSa) * invOut));
+                        dd[di + 2] = Math.min(255, Math.round((pb + dd[di + 2] * da * oneMinusSa) * invOut));
                         dd[di + 3] = Math.round(outA * 255);
                     }
                 }
@@ -3430,11 +3650,7 @@ class OverlayRenderer {
     }
 
     _paintRightMedia(cv, media, titleInfoPre, ox, oy, showBackdropOpt, outlineOn, showAlbum) {
-        cv.clear(COL.clear);
         const showBackdrop = showBackdropOpt !== false;
-        const drawMediaTxt = (str, x, y, size, color, opts) => outlineOn
-            ? drawTextSubtleBlackOutline(cv, str, x, y, size, color, opts)
-            : cv.text(str, x, y, size, color, opts || {});
         const coverSide = COVER_SIDE; // 176
         const coverX = 132; // world x = 1244 + 132 = 1376
         const coverY = 98;  // world y = 88 + 98 = 186 -> 362 (balanced top/bottom margins inside wing)
@@ -3442,11 +3658,43 @@ class OverlayRenderer {
 
         const hasMedia = Boolean(media && media.active && media.title);
         const cover = hasMedia ? media.cover : null;
+        const coverRef = cover && cover.d ? cover.d : null;
+        const subRaw = hasMedia ? (media.artist || media.source || '') : '';
+        const album = (hasMedia && showAlbum && media.album && media.album !== subRaw && media.album !== media.title) ? media.album : '';
+        const barW = 356;
+        const hasProgress = hasMedia && typeof media.totalSec === 'number' && media.totalSec > 0 && typeof media.elapsedSec === 'number';
+        const elapsedSecClamped = hasProgress ? Math.floor(Math.max(0, media.elapsedSec)) : -1;
+        const fillW = hasProgress ? Math.max(0, Math.round(barW * clamp(media.frac || 0, 0, 1))) : -1;
+        const playingBit = hasMedia ? (media.playing === false ? 0 : 1) : 0;
+        const liveTag = (hasMedia && !hasProgress) ? (media.playing === false ? tr('PAUSED') : (media.source || tr('LIVE AUDIO'))) : '';
+        const coverId = (cover && cover.id !== undefined && cover.id !== null) ? String(cover.id) : '';
+        const coverRevKey = (hasMedia && media.coverRev !== undefined && media.coverRev !== null) ? String(media.coverRev) : '';
+        const staticKey = [
+            cv.w, cv.h, getLanguage(), showBackdrop ? 1 : 0, outlineOn ? 1 : 0,
+            typeof ox === 'number' ? ox : 1244, typeof oy === 'number' ? oy : 88,
+            hasMedia ? 1 : 0, coverId, coverRevKey, cover ? (cover.w + 'x' + cover.h) : '0',
+            subRaw, album, elapsedSecClamped, fillW, playingBit, liveTag,
+        ].join('|');
+
+        const sc = this._mediaStaticCache;
+        if (sc && sc.key === staticKey && sc.coverRef === coverRef && sc.buf.length === cv.d.length) {
+            sc.buf.copy(cv.d);
+            if (hasMedia) {
+                const tInfoCached = titleInfoPre || computeTitleMarquee(cv, media.title, 392, [38, 35, 32], 32, 0);
+                if (tInfoCached && tInfoCached.text) {
+                    this._drawMarqueeTitle(cv, tInfoCached, fgCx, 338, 392, outlineOn);
+                }
+            }
+            return;
+        }
+
+        const drawMediaTxt = (str, x, y, size, color, opts) => outlineOn
+            ? drawTextSubtleBlackOutline(cv, str, x, y, size, color, opts)
+            : cv.text(str, x, y, size, color, opts || {});
 
         if (cover && cover.d && cover.w === coverSide && cover.h === coverSide) {
+            let copiedBg = false;
             if (showBackdrop) {
-                const coverId = (cover.id !== undefined && cover.id !== null) ? String(cover.id) : '';
-                const coverRevKey = (media.coverRev !== undefined && media.coverRev !== null) ? String(media.coverRev) : '';
                 const coverSig = coverId + '|' + coverRevKey + '|' + coverSide + '|' +
                     cv.w + 'x' + cv.h + '|' + (typeof ox === 'number' ? ox : 1244) + ',' +
                     (typeof oy === 'number' ? oy : 88) + ',' + fgCx;
@@ -3468,12 +3716,16 @@ class OverlayRenderer {
                 }
                 if (bgBuf && bgBuf.length === cv.d.length) {
                     bgBuf.copy(cv.d);
+                    copiedBg = true;
                 }
             }
+            if (!copiedBg) cv.clear(COL.clear);
             blitCoverArt(cv, coverX, coverY, cover, 4);
         } else {
             if (showBackdrop) {
-                paintRadialGlow(cv, fgCx, coverY + Math.round(coverSide / 2), 138, [56, 178, 246], hasMedia ? 38 : 24);
+                this._paintRadialGlowCached(cv, fgCx, coverY + Math.round(coverSide / 2), 138, [56, 178, 246], hasMedia ? 38 : 24);
+            } else {
+                cv.clear(COL.clear);
             }
             cv.fillRect(fgCx - 2, coverY + 54, 5, 52, '#aeb6c0');
             cv.fillRect(fgCx + 1, coverY + 54, 27, 5, '#aeb6c0');
@@ -3485,16 +3737,10 @@ class OverlayRenderer {
         if (!hasMedia) {
             drawMediaTxt(tr('No Media Playing'), fgCx, 338, 25, '#d7dce2', { font: 'label', align: 'center' });
             drawMediaTxt(tr('Press BC for Trip Info'), fgCx, 376, 18, '#9ca4ae', { font: 'label', align: 'center' });
+            this._mediaStaticCache = { key: staticKey, coverRef, buf: Buffer.from(cv.d) };
             return;
         }
 
-        const tInfo = titleInfoPre || computeTitleMarquee(cv, media.title, 392, [38, 35, 32], 32, 0);
-        if (tInfo && tInfo.text) {
-            this._drawMarqueeTitle(cv, tInfo, fgCx, 338, 392, outlineOn);
-        }
-
-        const subRaw = media.artist || media.source || '';
-        const album = showAlbum && media.album && media.album !== subRaw && media.album !== media.title ? media.album : '';
         if (subRaw) {
             const aFit = fitTextLine(cv, subRaw, 388, [27, 24, 21, 18], 'label');
             drawMediaTxt(aFit.text, fgCx, album ? 370 : 382, aFit.size, '#c6cbd2', { font: 'label', align: 'center' });
@@ -3504,21 +3750,25 @@ class OverlayRenderer {
             drawMediaTxt(albumFit.text, fgCx, 398, albumFit.size, '#929aa4', { font: 'label', align: 'center' });
         }
 
-        const barW = 356;
         const barX0 = fgCx - Math.round(barW / 2); // 42 -> world x = 1286..1642
         const barY = 444;
         const barH = 6;
 
-        if (typeof media.totalSec === 'number' && media.totalSec > 0 && typeof media.elapsedSec === 'number') {
-            const frac = clamp(media.frac || 0, 0, 1);
-            const fillW = Math.max(0, Math.round(barW * frac));
+        if (hasProgress) {
             drawMediaTxt(formatDuration(Math.max(0, media.elapsedSec)), fgCx, 428, 19, '#d9dde2', { font: 'label', align: 'center' });
             fillSlantBar(cv, barX0, barY, barW, barH, barW, [102, 106, 112, 255]);
             fillSlantBar(cv, barX0, barY, barW, barH, fillW,
                 media.playing === false ? [168, 173, 179, 255] : [226, 59, 67, 255]);
         } else {
-            const liveTag = media.playing === false ? tr('PAUSED') : (media.source || tr('LIVE AUDIO'));
             drawMediaTxt(liveTag, fgCx, 428, 19, '#c6cbd2', { font: 'label', align: 'center' });
+        }
+
+        // Snapshot everything behind the scrolling title so marquee frames only composite the title strip.
+        this._mediaStaticCache = { key: staticKey, coverRef, buf: Buffer.from(cv.d) };
+
+        const tInfo = titleInfoPre || computeTitleMarquee(cv, media.title, 392, [38, 35, 32], 32, 0);
+        if (tInfo && tInfo.text) {
+            this._drawMarqueeTitle(cv, tInfo, fgCx, 338, 392, outlineOn);
         }
     }
 
@@ -3533,23 +3783,12 @@ class OverlayRenderer {
         const now = typeof nowMs === 'number' && isFinite(nowMs) ? nowMs : Date.now();
         const media = mediaSnap || null;
         const showMediaBackdrop = s.mediaBackdrop !== false;
-        const remKey = media && typeof media.remainSec === 'number' ? Math.ceil(media.remainSec) : -1;
-        const totKey = media && typeof media.totalSec === 'number' ? Math.floor(media.totalSec) : -1;
-        const tElapsed = media ? Math.max(0, now - (media.titleSinceMs || media.trackSinceMs || 0)) : 0;
-        const titleInfo = (media && media.active && media.title)
-            ? computeTitleMarquee(lRw.cv, media.title, 392, [38, 35, 32], 32, tElapsed)
-            : null;
-        this.mediaMarqueeActive = Boolean(titleInfo && titleInfo.scrolling && media.playing !== false);
-        const offKey = titleInfo ? (titleInfo.scrolling ? Math.round(titleInfo.offsetPx / 2) : 0) : 0;
         const rightWidgetTextOutline = s.rightWidgetTextOutline !== false;
-        const rwKey = 'M|' + getLanguage() + '|' + ctx.rwRect.x + ',' + ctx.rwRect.y + '|' + (showMediaBackdrop ? 1 : 0) + '|' + (s.mediaShowAlbum === true ? 1 : 0) + '|' + (rightWidgetTextOutline ? 1 : 0) + '|' + (media
-            ? [media.active ? 1 : 0, media.playing ? 1 : 0, media.title, media.artist, media.album || '', media.coverRev,
-                media.cover && media.cover.id ? media.cover.id : '',
-                offKey, remKey, totKey].join('|')
-            : 'none');
-        if (rwKey === this.lastRightWidgetKey && (!this.cr || lRw.prevBuf)) return false;
-        this._paintRightMedia(lRw.cv, media, titleInfo, ctx.rwRect.x, ctx.rwRect.y, showMediaBackdrop, rightWidgetTextOutline, s.mediaShowAlbum === true);
-        this.lastRightWidgetKey = rwKey;
+        const spec = this._buildMediaRenderSpec(lRw.cv, media, s, now, ctx.rwRect, showMediaBackdrop, rightWidgetTextOutline);
+        this.mediaMarqueeActive = spec.marqueeActive;
+        if (spec.rwKey === this.lastRightWidgetKey && (!this.cr || lRw.prevBuf)) return false;
+        this._paintRightMedia(lRw.cv, media, spec.titleInfo, ctx.rwRect.x, ctx.rwRect.y, showMediaBackdrop, rightWidgetTextOutline, s.mediaShowAlbum === true);
+        this.lastRightWidgetKey = spec.rwKey;
         this._upload('right_widget');
         return true;
     }
@@ -3708,7 +3947,6 @@ class OverlayRenderer {
      * Right-Wing Curved BMW Boomerang Efficiency Widget (chyiz-aligned + BEV/PHEV/ICE adaptive):
      */
     _paintRightTrip(cv, t, hero, profile, units, eff) {
-        cv.clear(COL.clear);
         const tel = t || {};
         const leftX = 26;
         const midX = 212;
@@ -3781,7 +4019,7 @@ class OverlayRenderer {
         }
 
         const glowRgb = (isEv || isPhev) ? [56, 199, 255] : [154, 166, 180];
-        paintWingContrastBackdrop(cv, 210, 288, glowRgb, (isEv || isPhev) ? 28 : 20);
+        this._paintWingBgCached(cv, 210, 288, glowRgb, (isEv || isPhev) ? 28 : 20);
 
         const rangeLbl = (tel && tel.bcResetLabel) ? String(tel.bcResetLabel).trim() : '';
         if (rangeLbl && !isIce) {
@@ -3972,7 +4210,6 @@ class OverlayRenderer {
      *     plus `'Press BC to dismiss'`.
      */
     _paintRightTpmsAlerts(cv, t, alertObj, units) {
-        cv.clear(COL.clear);
         const midX = 198;
         const leftX = 42;
         const rightX = 354;
@@ -4063,7 +4300,7 @@ class OverlayRenderer {
 
         // 1. NORMAL 4-WHEEL TPMS VIEW (no active alert)
         if (!alertObj) {
-            paintRadialGlow(cv, midX, 244, 156, [56, 178, 246], 24);
+            this._paintRadialGlowCached(cv, midX, 244, 156, [56, 178, 246], 24);
             drawTextBoldShadow(cv, tr('TIRE PRESSURE & TEMP'), midX, 114, 18, COL.tagGray, { font: 'bold', align: 'center' });
             cv.fillRect(bannerX0 + 8, 130, bannerW - 16, 2, [0, 2, 6, 195]);
             cv.fillRect(bannerX0 + 8, 128, bannerW - 16, 2, COL.divider);
@@ -4083,7 +4320,7 @@ class OverlayRenderer {
         const bannerFill = isRed ? [88, 16, 22, 232] : [78, 48, 10, 232];
         const bannerRim = isRed ? [239, 68, 68, 245] : [255, 179, 71, 245];
 
-        paintRadialGlow(cv, midX, 242, 176, glowRgb, 44);
+        this._paintRadialGlowCached(cv, midX, 242, 176, glowRgb, 44);
         cv.roundRect(bannerX0, 92, bannerW, 40, 8, bannerFill);
         cv.strokeRoundRect(bannerX0, 92, bannerW, 40, 8, 2, bannerRim);
 
@@ -4146,13 +4383,12 @@ class OverlayRenderer {
      *     world `y <= 490`, leaving 60px clearance above BMW's stock `19 mi  21 mi` range text at `world y = 550`).
      */
     _paintRightCharging(cv, chg, t, units) {
-        cv.clear(COL.clear);
         const c = chg || {};
         const midX = 206;
         const leftX = 52;
         const rightX = 360;
 
-        paintRadialGlow(cv, midX, 232, 172, [56, 178, 246], 38);
+        this._paintRadialGlowCached(cv, midX, 232, 172, [56, 178, 246], 38);
         const hdr = c.preconActive
             ? tr('CHARGING  -  PRECOND')
             : (c.plugLocked ? tr('CHARGING  -  LOCKED') : tr('CHARGING'));
@@ -4247,10 +4483,13 @@ class OverlayRenderer {
         }
     }
 
-    _paintHudYanosik(cv, alert, lang) {
+    _paintHudYanosik(cv, alert, lang, opts) {
         cv.clear(COL.clear);
         const parts = yanosikHudTextParts(alert, lang || getLanguage());
         if (!parts || !parts.text) return false;
+        if (opts && opts.overlapsRoad) {
+            cv.roundRect(0, 1, cv.w, cv.h - 2, 7, [4, 7, 12, 224]);
+        }
         const maxW = Math.max(40, cv.w - 8);
         const sizes = [22, 20, 18, 16, 14];
         const textOpts = { font: 'bold', literal: true };

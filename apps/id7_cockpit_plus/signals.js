@@ -18,7 +18,7 @@ const { decodeCarUnits, resolveUnits } = require('./units');
 const { NavTracker } = require('./nav_tracker');
 const { MediaTracker } = require('./media_tracker');
 const { YanosikTracker } = require('./yanosik_tracker');
-const { reconcileVisionSettings } = require('./vision_settings');
+const { reconcileVisionSettings, resolveHudModeState } = require('./vision_settings');
 
 const IPC_STALE_MS = 3000;
 const IPC_DIR_DEFAULT = '/dev/shm/cluster-info';
@@ -170,6 +170,24 @@ class FastKw {
 const GEARS = { G1: 1, G2: 2, G3: 3, G4: 4, G5: 5, G6: 6, G7: 7, G8: 8, G9: 9, G10: 10, R: -1, N_OR_P: 0 };
 const STAGES = { P: 'P', R: 'R', N: 'N', D: 'D', 1: 'P', 2: 'R', 3: 'N', 4: 'D' };
 const PROGRAMS = { S_MINUS_PROGRAMM: 'S', M_MINUS_PROGRAMM: 'M', 1: 'S', 2: 'M' };
+
+function mdriveProgramOf(raw) {
+    if (raw === undefined || raw === null) return undefined;
+    if (typeof raw === 'number') {
+        if (!isFinite(raw) || raw < 0 || raw >= 15) return undefined;
+        if (raw === 1) return 'S';
+        if (raw === 2) return 'M';
+        if (raw === 0) return 'D';
+        return undefined;
+    }
+    const s = String(raw).trim();
+    if (!s) return undefined;
+    const u = s.toUpperCase();
+    if (/NOT|INACTIVE|INVALID|SIGNAL|UNKNOWN|OFF|INIT|NO_|UNGUELTIG|UNAVAIL/.test(u)) return undefined;
+    if (PROGRAMS[s]) return PROGRAMS[s];
+    if (u === 'D_PROGRAMM' || u === 'D_MINUS_PROGRAMM' || u === 'D') return 'D';
+    return undefined;
+}
 
 function gearOf(x) {
     if (typeof x === 'number') {
@@ -2204,8 +2222,9 @@ class SignalHub {
         watch('de.bmw.infotainment.misc.MDrive', {
             dataDisplayGearbox: (v) => {
                 if (!v || typeof v !== 'object') return;
-                const p = PROGRAMS[v.displayProgramGearbox];
-                this.live.mdriveProgram = p || 'D';
+                const p = mdriveProgramOf(v.displayProgramGearbox);
+                if (!p) return;
+                this.live.mdriveProgram = p;
                 this.live.mdriveActive = true;
                 markReal();
             },
@@ -2774,9 +2793,10 @@ class SignalHub {
         const ex = this._demandExtra || {};
         const forceAll = Boolean(ex.diagVisible || this.probe.untilMs > Date.now());
 
-        const enabled = s.enabled !== false;
-        const target = s.displayTarget || 'both';
-        const wantHud = enabled && (target === 'both' || target === 'hud');
+        const hudState = resolveHudModeState(s);
+        const enabled = hudState.cockpitEnabled;
+        const target = hudState.targetPref;
+        const wantHud = hudState.hudActive;
         const wantCluster = enabled && (target === 'both' || target === 'cluster');
         const wantPanel = wantCluster && (s.clusterSlotMode || 'panel_only') !== 'map_only';
 
@@ -2786,7 +2806,7 @@ class SignalHub {
         const anyHudHeadway = l1 === 'headway' || l2 === 'headway' || l3 === 'headway';
         const anyHudBrake = l1 === 'brake' || l2 === 'brake' || l3 === 'brake';
 
-        const wantGapAhead = (enabled && wantHud && ((s.hudHeadway || 'full') !== 'off' || anyHudHeadway)) || forceAll;
+        const wantGapAhead = (hudState.allowTelemetryOnHud && ((s.hudHeadway || 'full') !== 'off' || anyHudHeadway)) || forceAll;
         const wantClimate = (enabled && wantPanel && s.cabinTempDisplay !== false) || forceAll;
         const wantMedia = (enabled && wantPanel && (s.widgetMedia !== false || s.widgetTrip !== false)) || forceAll;
         const wantClusterNav = (wantPanel || (wantCluster && s.mapHostMode === 'native')) && (
@@ -2794,14 +2814,17 @@ class SignalHub {
             s.clusterTurnCard !== false ||
             s.clusterEtaPill !== false
         );
-        const wantNav = (enabled && ((wantHud && (s.hudNavMode || 'own_nav_minimap') !== 'yield_route') || wantClusterNav)) || forceAll;
+        const hudNavMode = s.hudNavMode || 'own_nav_minimap';
+        const wantHudNavSignal = hudState.allowGuidanceOnHud &&
+            (hudState.hudMode === 'guidance_only' || hudNavMode !== 'yield_route');
+        const wantNav = (enabled && (wantHudNavSignal || wantClusterNav)) || forceAll;
 
         const crMode = s.cornerRightDisplay || 'oil';
         const clMode = s.cornerLeftDisplay || 'cool_only';
         const smartAlerts = s.smartAlerts !== false;
         const veh = s.vehicle || 'auto';
         const wantIceReason = (enabled && veh !== 'ice' && s.iceChargeBar !== false &&
-            ((wantCluster && (s.brakeIndicator || 'bar_num') !== 'off') || (wantHud && anyHudBrake))) || forceAll;
+            ((wantCluster && (s.brakeIndicator || 'bar_num') !== 'off') || (hudState.allowTelemetryOnHud && anyHudBrake))) || forceAll;
 
         this._demand = {
             gapAhead: wantGapAhead,
@@ -2809,7 +2832,7 @@ class SignalHub {
             media: wantMedia,
             nav: wantNav,
             effReason: wantIceReason,
-            brakeUds: (enabled && ((wantCluster && (s.brakeIndicator || 'bar_num') !== 'off') || (wantHud && anyHudBrake))) || forceAll,
+            brakeUds: (enabled && ((wantCluster && (s.brakeIndicator || 'bar_num') !== 'off') || (hudState.allowTelemetryOnHud && anyHudBrake))) || forceAll,
             hvUds: (enabled && veh !== 'ice') || forceAll,
             v12Uds: (enabled && (smartAlerts || (wantPanel && s.widgetTrip !== false) || (wantCluster && (crMode === 'auto' || crMode === 'v12')))) || forceAll,
             gbxUds: (enabled && (smartAlerts || (wantPanel && s.widgetTrip !== false) || (wantCluster && (clMode === 'oil_gbx' || crMode === 'gbx')))) || forceAll,
@@ -3918,5 +3941,5 @@ module.exports = {
     calcCarClockOffsetMin, calcFullLocalDateOffsetMin, calcAutoTimeOffsetMin, calcKombiShowTimeOffsetMin, parseHmiTimeZoneOffsetMin,
     computeFrictionBrake, computeChargingState, computeIceBatteryCharge, decodeIceStartReason,
     decodeDscPressure, decodeDscPedal, decodeDscRegen, bcToL100, bcEvToKmPerKwh, decodeResetOption, decodeResetLogicData,
-    flagActive, gearOf, stageOf, selectionOf, programOf, driveModeOf,
+    flagActive, gearOf, stageOf, selectionOf, programOf, mdriveProgramOf, driveModeOf,
 };

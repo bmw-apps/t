@@ -491,34 +491,51 @@ function paginateTitle(cv, title, maxW, sizes, minSize, elapsedMs) {
 }
 
 /**
+ * C^1 smooth fixed-duration ease-in -> constant-speed glide -> ease-out progression.
+ * Using a fixed ramp (~350 ms) prevents multi-second dead zones on very long song titles
+ * while keeping the steady reading cruise slow (~24 px/s forward, ~34 px/s return).
+ */
+function easeMarqueeMove(elapsedMoveMs, totalMoveMs, rampMs) {
+    if (totalMoveMs <= 0) return 1;
+    const t = Math.max(0, Math.min(totalMoveMs, elapsedMoveMs));
+    const r = Math.max(1, Math.min(rampMs, totalMoveMs * 0.25));
+    const denom = totalMoveMs - r;
+    if (t < r) return (t * t) / (2 * r * denom);
+    if (t < totalMoveMs - r) return (t - 0.5 * r) / denom;
+    const u = totalMoveMs - t;
+    return 1 - (u * u) / (2 * r * denom);
+}
+
+/**
  * Smooth back-and-forth horizontal marquee for long titles and lyrics:
- * fits cleanly inside `maxW` across `sizes` if possible; otherwise slides smoothly
- * from start -> end -> start with ease-in-out pauses at both ends.
+ * fits cleanly inside `maxW` across `sizes` if possible; otherwise glides slowly
+ * at a steady reading pace from start -> end -> start with comfortable end pauses.
  */
 function computeTitleMarquee(cv, title, maxW, sizes, minSize, elapsedMs) {
     const szList = Array.isArray(sizes) && sizes.length ? sizes : [38, 35, 32];
     const minSz = minSize || szList[szList.length - 1] || 32;
     const clean = cleanMediaText(String(title || ''), 220);
-    if (!clean) return { text: '', size: szList[0], scrolling: false, offsetPx: 0, overflow: 0, textW: 0 };
+    if (!clean) return { text: '', size: szList[0], scrolling: false, offsetPx: 0, rawOffsetPx: 0, overflow: 0, textW: 0 };
 
     for (let i = 0; i < szList.length; i++) {
         const sz = szList[i];
         const w = cv.textWidth(clean, sz, BOLD_OPTS);
         if (w <= maxW) {
-            return { text: clean, size: sz, scrolling: false, offsetPx: 0, overflow: 0, textW: w };
+            return { text: clean, size: sz, scrolling: false, offsetPx: 0, rawOffsetPx: 0, overflow: 0, textW: w };
         }
     }
 
     const textW = cv.textWidth(clean, minSz, BOLD_OPTS);
     const overflow = Math.max(0, Math.ceil(textW - maxW));
     if (overflow <= 2) {
-        return { text: clean, size: minSz, scrolling: false, offsetPx: 0, overflow: 0, textW };
+        return { text: clean, size: minSz, scrolling: false, offsetPx: 0, rawOffsetPx: 0, overflow: 0, textW };
     }
 
-    const START_HOLD_MS = 750;
-    const END_HOLD_MS = 950;
-    const fwdMs = Math.max(900, Math.round((overflow / 75) * 1000));
-    const backMs = Math.max(700, Math.round((overflow / 95) * 1000));
+    const START_HOLD_MS = 1400;
+    const END_HOLD_MS = 2000;
+    const RAMP_MS = 350;
+    const fwdMs = Math.max(2400, Math.round((overflow / 24) * 1000));
+    const backMs = Math.max(1800, Math.round((overflow / 34) * 1000));
     const totalCycle = START_HOLD_MS + fwdMs + END_HOLD_MS + backMs;
     const tIn = Math.max(0, typeof elapsedMs === 'number' && isFinite(elapsedMs) ? elapsedMs : 0) % totalCycle;
 
@@ -526,16 +543,15 @@ function computeTitleMarquee(cv, title, maxW, sizes, minSize, elapsedMs) {
     if (tIn < START_HOLD_MS) {
         rawOff = 0;
     } else if (tIn < START_HOLD_MS + fwdMs) {
-        const p = (tIn - START_HOLD_MS) / fwdMs;
-        rawOff = overflow * (0.5 - 0.5 * Math.cos(Math.PI * p));
+        rawOff = overflow * easeMarqueeMove(tIn - START_HOLD_MS, fwdMs, RAMP_MS);
     } else if (tIn < START_HOLD_MS + fwdMs + END_HOLD_MS) {
         rawOff = overflow;
     } else {
-        const p = (tIn - START_HOLD_MS - fwdMs - END_HOLD_MS) / backMs;
-        rawOff = overflow * (0.5 + 0.5 * Math.cos(Math.PI * p));
+        rawOff = overflow * (1 - easeMarqueeMove(tIn - START_HOLD_MS - fwdMs - END_HOLD_MS, backMs, RAMP_MS));
     }
-    const offsetPx = Math.max(0, Math.min(overflow, Math.round(rawOff)));
-    return { text: clean, size: minSz, scrolling: true, offsetPx, overflow, textW };
+    const rawOffsetPx = Math.max(0, Math.min(overflow, rawOff));
+    const offsetPx = Math.max(0, Math.min(overflow, Math.round(rawOffsetPx)));
+    return { text: clean, size: minSz, scrolling: true, offsetPx, rawOffsetPx, overflow, textW };
 }
 
 function parseTimeStruct(v) {
@@ -1491,7 +1507,7 @@ class MediaTracker {
     triggerBcClick(reason, nowMs) {
         const now = typeof nowMs === 'number' ? nowMs : Date.now();
         const src = reason || 'bc';
-        const minGapMs = (this.lastBcSource && this.lastBcSource !== src) ? 650 : 160;
+        const minGapMs = (this.lastBcSource && this.lastBcSource !== src) ? 650 : 60;
         if (this.lastBcAt > 0 && now - this.lastBcAt < minGapMs) return false;
         this.lastBcAt = now;
         this.bcClicks++;

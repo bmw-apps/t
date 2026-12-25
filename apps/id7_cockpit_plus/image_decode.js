@@ -272,6 +272,135 @@ const WING_INNER_X = [
 ];
 const WING_BOTTOM_Y = 599;
 
+const _backdropLutCache = Object.create(null);
+
+function _getBackdropLut(cw, ch, ox, oy, vx, vy, s, sh) {
+    const key = [cw, ch, ox, oy, vx, vy, s, sh].join(':');
+    if (_backdropLutCache[key]) return _backdropLutCache[key];
+
+    const artW = 524;
+    const artH = 524;
+    const artX0World = 1552 - Math.round(artW / 2);
+    const artY0World = 344 - Math.round(artH / 2);
+    const srcSpanX = (s - 1) / artW;
+    const srcSpanY = (sh - 1) / artH;
+    const peakArtAlpha = 98;
+    const rxVig = 124;
+    const ryVig = 148;
+
+    const topYByX = new Float32Array(cw);
+    for (let x = 0; x < cw; x++) {
+        topYByX[x] = pwl(WING_TOP_Y, ox + x);
+    }
+
+    const total = cw * ch;
+    const idxTmp = new Int32Array(total);
+    const o00Tmp = new Int32Array(total);
+    const o10Tmp = new Int32Array(total);
+    const o01Tmp = new Int32Array(total);
+    const o11Tmp = new Int32Array(total);
+    const k00Tmp = new Float32Array(total);
+    const k10Tmp = new Float32Array(total);
+    const k01Tmp = new Float32Array(total);
+    const k11Tmp = new Float32Array(total);
+    const bRTmp = new Float32Array(total);
+    const bGTmp = new Float32Array(total);
+    const bBTmp = new Float32Array(total);
+    const outATmp = new Uint8Array(total);
+
+    let n = 0;
+    for (let y = 0; y < ch; y++) {
+        const wy = oy + y;
+        const rowOut = y * cw;
+        const vdy = (y - vy) / ryVig;
+        const vdy2 = vdy * vdy;
+
+        const inYBand = wy >= 91 && wy <= WING_BOTTOM_Y;
+        const botAa = inYBand ? smoothstep(WING_BOTTOM_Y, WING_BOTTOM_Y - 3, wy) : 0;
+        const innerX = inYBand ? pwl(WING_INNER_X, wy) : 9999;
+        const outerX = inYBand ? pwl(WING_OUTER_X, wy) : -1;
+        const innerFadeLo = innerX - 1.5;
+        const innerFadeHi = innerX + 2.0;
+
+        for (let x = 0; x < cw; x++) {
+            const wx = ox + x;
+            let mask = 0;
+            if (inYBand && wx >= innerFadeLo && wx <= outerX) {
+                const topY = topYByX[x];
+                if (wy >= topY) {
+                    const topAa = smoothstep(topY, topY + 3, wy);
+                    const rightAa = smoothstep(outerX, outerX - 3, wx);
+                    const innerFade = smoothstep(innerFadeLo, innerFadeHi, wx);
+                    mask = topAa * botAa * rightAa * innerFade;
+                }
+            }
+            const artA = mask > 0.005 ? (peakArtAlpha * mask) : 0;
+
+            const vdx = (x - vx) / rxVig;
+            const vDist = Math.sqrt(vdx * vdx + vdy2);
+            const vigFade = (vDist < 1 && wx >= 1276) ? smoothstep(1.0, 0.25, vDist) : 0;
+
+            if (artA <= 0.5 && vigFade <= 0.005) continue;
+
+            const artDim = 1 - 0.72 * vigFade;
+            const dArtA = (artA / 255) * artDim;
+            const darkA = 0.46 * vigFade;
+            const outA = darkA + dArtA * (1 - darkA);
+            if (outA <= 0.002) continue;
+
+            idxTmp[n] = (rowOut + x) * 4;
+            outATmp[n] = Math.min(255, Math.round(outA * 255));
+            const invOut = 1 / outA;
+            bRTmp[n] = 4 * darkA * invOut;
+            bGTmp[n] = 7 * darkA * invOut;
+            bBTmp[n] = 12 * darkA * invOut;
+
+            if (mask > 0.005) {
+                const sx = Math.max(0, Math.min(s - 1, (wx - artX0World) * srcSpanX));
+                const sy = Math.max(0, Math.min(sh - 1, (wy - artY0World) * srcSpanY));
+                const ix0 = Math.floor(sx);
+                const iy0 = Math.floor(sy);
+                const ix1 = ix0 + 1 < s ? ix0 + 1 : ix0;
+                const iy1 = iy0 + 1 < sh ? iy0 + 1 : iy0;
+                const fx = sx - ix0;
+                const fy = sy - iy0;
+                const kArt = (dArtA * (1 - darkA)) * invOut;
+
+                o00Tmp[n] = (iy0 * s + ix0) * 3;
+                o10Tmp[n] = (iy0 * s + ix1) * 3;
+                o01Tmp[n] = (iy1 * s + ix0) * 3;
+                o11Tmp[n] = (iy1 * s + ix1) * 3;
+                k00Tmp[n] = ((1 - fx) * (1 - fy)) * kArt;
+                k10Tmp[n] = (fx * (1 - fy)) * kArt;
+                k01Tmp[n] = ((1 - fx) * fy) * kArt;
+                k11Tmp[n] = (fx * fy) * kArt;
+            }
+            n++;
+        }
+    }
+
+    const lut = {
+        n,
+        idx: idxTmp.slice(0, n),
+        o00: o00Tmp.slice(0, n),
+        o10: o10Tmp.slice(0, n),
+        o01: o01Tmp.slice(0, n),
+        o11: o11Tmp.slice(0, n),
+        k00: k00Tmp.slice(0, n),
+        k10: k10Tmp.slice(0, n),
+        k01: k01Tmp.slice(0, n),
+        k11: k11Tmp.slice(0, n),
+        bR: bRTmp.slice(0, n),
+        bG: bGTmp.slice(0, n),
+        bB: bBTmp.slice(0, n),
+        outA: outATmp.slice(0, n),
+    };
+    const keys = Object.keys(_backdropLutCache);
+    if (keys.length >= 2) delete _backdropLutCache[keys[0]];
+    _backdropLutCache[key] = lut;
+    return lut;
+}
+
 /**
  * Full-wing gauge-edge translucent album-art backdrop matching BMW's stock Media widget:
  *   - 1-pass smoothed zoomed artwork extends cleanly to the top, outer-right & bottom gauge edges
@@ -293,119 +422,39 @@ function buildStockBackdrop(cover, cw, ch, opts) {
     const sh = cover.h;
     const srcRgba = cover.d;
     const blurred = Buffer.allocUnsafe(s * sh * 3);
+    const inv9 = 1 / 9;
 
-    // 1-pass 3x3 smoothing keeps bold shapes & colors recognizable like BMW's stock wing backdrop
+    // 1-pass 3x3 smoothing without temporary per-pixel array allocations
     for (let y = 0; y < sh; y++) {
-        const ym = y > 0 ? y - 1 : 0;
-        const yp = y + 1 < sh ? y + 1 : sh - 1;
-        const rows = [ym, y, yp];
+        const ymOff = (y > 0 ? y - 1 : 0) * s;
+        const y0Off = y * s;
+        const ypOff = (y + 1 < sh ? y + 1 : sh - 1) * s;
+        const dstRow = y * s * 3;
         for (let x = 0; x < s; x++) {
             const xm = x > 0 ? x - 1 : 0;
             const xp = x + 1 < s ? x + 1 : s - 1;
-            const cols = [xm, x, xp];
-            let r = 0, g = 0, b = 0;
-            for (let ry = 0; ry < 3; ry++) {
-                const rowOff = rows[ry] * s;
-                for (let cx0 = 0; cx0 < 3; cx0++) {
-                    const so = (rowOff + cols[cx0]) * 4;
-                    r += srcRgba[so];
-                    g += srcRgba[so + 1];
-                    b += srcRgba[so + 2];
-                }
-            }
-            const dstOff = (y * s + x) * 3;
-            blurred[dstOff] = Math.round(r / 9);
-            blurred[dstOff + 1] = Math.round(g / 9);
-            blurred[dstOff + 2] = Math.round(b / 9);
+            const i00 = (ymOff + xm) * 4, i10 = (ymOff + x) * 4, i20 = (ymOff + xp) * 4;
+            const i01 = (y0Off + xm) * 4, i11 = (y0Off + x) * 4, i21 = (y0Off + xp) * 4;
+            const i02 = (ypOff + xm) * 4, i12 = (ypOff + x) * 4, i22 = (ypOff + xp) * 4;
+            const dstOff = dstRow + x * 3;
+            blurred[dstOff]     = ((srcRgba[i00] + srcRgba[i10] + srcRgba[i20] + srcRgba[i01] + srcRgba[i11] + srcRgba[i21] + srcRgba[i02] + srcRgba[i12] + srcRgba[i22]) * inv9 + 0.5) | 0;
+            blurred[dstOff + 1] = ((srcRgba[i00 + 1] + srcRgba[i10 + 1] + srcRgba[i20 + 1] + srcRgba[i01 + 1] + srcRgba[i11 + 1] + srcRgba[i21 + 1] + srcRgba[i02 + 1] + srcRgba[i12 + 1] + srcRgba[i22 + 1]) * inv9 + 0.5) | 0;
+            blurred[dstOff + 2] = ((srcRgba[i00 + 2] + srcRgba[i10 + 2] + srcRgba[i20 + 2] + srcRgba[i01 + 2] + srcRgba[i11 + 2] + srcRgba[i21 + 2] + srcRgba[i02 + 2] + srcRgba[i12 + 2] + srcRgba[i22 + 2]) * inv9 + 0.5) | 0;
         }
     }
 
+    const lut = _getBackdropLut(cw, ch, ox, oy, vx, vy, s, sh);
     const out = Buffer.alloc(cw * ch * 4);
-    // Span zoomed artwork generously over the whole Power % gauge face centered at world (1552, 344)
-    const artW = 524;
-    const artH = 524;
-    const artX0World = 1552 - Math.round(artW / 2);
-    const artY0World = 344 - Math.round(artH / 2);
-    const srcSpanX = (s - 1) / artW;
-    const srcSpanY = (sh - 1) / artH;
-    const peakArtAlpha = 98;
-    const rxVig = 124;
-    const ryVig = 148;
+    const { n, idx, o00, o10, o01, o11, k00, k10, k01, k11, bR, bG, bB, outA } = lut;
 
-    for (let y = 0; y < ch; y++) {
-        const wy = oy + y;
-        const rowOut = y * cw;
-        const vdy = (y - vy) / ryVig;
-
-        const inYBand = wy >= 91 && wy <= WING_BOTTOM_Y;
-        const botAa = inYBand ? smoothstep(WING_BOTTOM_Y, WING_BOTTOM_Y - 3, wy) : 0;
-        const innerX = inYBand ? pwl(WING_INNER_X, wy) : 9999;
-        const outerX = inYBand ? pwl(WING_OUTER_X, wy) : -1;
-        const innerFadeLo = innerX - 1.5;
-        const innerFadeHi = innerX + 2.0;
-
-        for (let x = 0; x < cw; x++) {
-            const wx = ox + x;
-
-            let artR = 0, artG = 0, artB = 0, artA = 0;
-            if (inYBand && wx >= innerFadeLo && wx <= outerX) {
-                const topY = pwl(WING_TOP_Y, wx);
-                if (wy >= topY) {
-                    const topAa = smoothstep(topY, topY + 3, wy);
-                    const rightAa = smoothstep(outerX, outerX - 3, wx);
-                    const innerFade = smoothstep(innerFadeLo, innerFadeHi, wx);
-                    const mask = topAa * botAa * rightAa * innerFade;
-                    if (mask > 0.005) {
-                        const sx = Math.max(0, Math.min(s - 1, (wx - artX0World) * srcSpanX));
-                        const sy = Math.max(0, Math.min(sh - 1, (wy - artY0World) * srcSpanY));
-                        const ix0 = Math.floor(sx);
-                        const iy0 = Math.floor(sy);
-                        const ix1 = Math.min(s - 1, ix0 + 1);
-                        const iy1 = Math.min(sh - 1, iy0 + 1);
-                        const fx = sx - ix0;
-                        const fy = sy - iy0;
-
-                        const o00 = (iy0 * s + ix0) * 3;
-                        const o10 = (iy0 * s + ix1) * 3;
-                        const o01 = (iy1 * s + ix0) * 3;
-                        const o11 = (iy1 * s + ix1) * 3;
-
-                        const w00 = (1 - fx) * (1 - fy);
-                        const w10 = fx * (1 - fy);
-                        const w01 = (1 - fx) * fy;
-                        const w11 = fx * fy;
-
-                        artR = blurred[o00] * w00 + blurred[o10] * w10 + blurred[o01] * w01 + blurred[o11] * w11;
-                        artG = blurred[o00 + 1] * w00 + blurred[o10 + 1] * w10 + blurred[o01 + 1] * w01 + blurred[o11 + 1] * w11;
-                        artB = blurred[o00 + 2] * w00 + blurred[o10 + 2] * w10 + blurred[o01 + 2] * w01 + blurred[o11 + 2] * w11;
-                        artA = peakArtAlpha * mask;
-                    }
-                }
-            }
-
-            // Compact local dark shadow behind foreground cover, title, artist, and bar ONLY (never darkens outer wing edges!)
-            const vdx = (x - vx) / rxVig;
-            const vDist = Math.sqrt(vdx * vdx + vdy * vdy);
-            const vigFade = (vDist < 1 && wx >= 1276) ? smoothstep(1.0, 0.25, vDist) : 0;
-
-            if (artA <= 0.5 && vigFade <= 0.005) continue;
-
-            const artDim = 1 - 0.72 * vigFade;
-            const dArtA = (artA / 255) * artDim;
-            const darkA = 0.46 * vigFade;
-            const outA = darkA + dArtA * (1 - darkA);
-            if (outA <= 0.002) continue;
-
-            const sr = Math.round((4 * darkA + artR * dArtA * (1 - darkA)) / outA);
-            const sg = Math.round((7 * darkA + artG * dArtA * (1 - darkA)) / outA);
-            const sb = Math.round((12 * darkA + artB * dArtA * (1 - darkA)) / outA);
-
-            const oo = (rowOut + x) * 4;
-            out[oo] = sr;
-            out[oo + 1] = sg;
-            out[oo + 2] = sb;
-            out[oo + 3] = Math.min(255, Math.round(outA * 255));
-        }
+    for (let i = 0; i < n; i++) {
+        const oo = idx[i];
+        const a = o00[i], b = o10[i], c = o01[i], d = o11[i];
+        const ka = k00[i], kb = k10[i], kc = k01[i], kd = k11[i];
+        out[oo]     = (bR[i] + blurred[a] * ka + blurred[b] * kb + blurred[c] * kc + blurred[d] * kd + 0.5) | 0;
+        out[oo + 1] = (bG[i] + blurred[a + 1] * ka + blurred[b + 1] * kb + blurred[c + 1] * kc + blurred[d + 1] * kd + 0.5) | 0;
+        out[oo + 2] = (bB[i] + blurred[a + 2] * ka + blurred[b + 2] * kb + blurred[c + 2] * kc + blurred[d + 2] * kd + 0.5) | 0;
+        out[oo + 3] = outA[i];
     }
 
     cover._backdrop = out;
