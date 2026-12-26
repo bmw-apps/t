@@ -202,11 +202,11 @@ function testActivatePendingRecoveryWhenWazeArrivesLater() {
 
 function testAppRequiresAndSchema2Catalog() {
   const appJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'apps', 'id7_cockpit_plus', 'app.json'), 'utf8'));
-  assert.strictEqual(appJson.version, '0.9.35');
+  assert.strictEqual(appJson.version, '0.10.1');
   assert.strictEqual(appJson.requires['cluster-render'], '2.10.0');
   assert.strictEqual(appJson.requires['waze-on-cluster'], '2.18.5');
   assert.strictEqual(appJson.requires['robertn_waze_cluster'], '0.10.2');
-  assert.strictEqual(appJson.requires['cockpit-fullview'], '1.1.2');
+  assert.strictEqual(appJson.requires['cockpit-fullview'], '1.2.0');
 
   const dryRes = childProcess.execFileSync(
     process.execPath,
@@ -237,7 +237,7 @@ function testAppRequiresAndSchema2Catalog() {
   const repoJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'mgu-repo.json'), 'utf8'));
   const repoApp = repoJson.components.find((c) => c.id === 'id7_cockpit_plus');
   assert.strictEqual(plDesc, repoApp.texts.pl.description, 'Schema 2 Polish description must match mgu-repo.json');
-  assert.ok(plDesc.includes('Wersja 0.9.35: wybór trybu wyświetlania HUD (Wszystko / Ostrzeżenia Yanosik / Wskazówki dojazdu / Mapa / Wył.) sterujący widocznością mapy na HUD w Mapy na zegarach, odcinkowy pomiar prędkości Yanosik z odczytem limitu km/h i trybem aktywnego pomiaru, nowa ikona i nazwa Cockpit+ PL, płynniejsze i wolniejsze przewijanie długich tytułów piosenek, natychmiastowe przełączanie widżetu przyciskiem BC oraz poprawka wyświetlania biegu D1-D8 na dolnym pasku.'));
+  assert.ok(plDesc.includes('Wersja 0.10.1 wprowadza nowy wygląd ustawień Cockpit+ PL, poprawki wydajności, rozszerzone możliwości konfiguracji HUD oraz naprawia wyświetlanie biegów D1-D8 na dolnym pasku.'));
   assert.ok(plDesc.includes('WAŻNE:') && plDesc.includes('1)') && plDesc.includes('2)'));
   assert.ok(plDesc.endsWith('PROBLEM Z INSTALACJĄ? Rozwiązanie na stronie: tinyurl.com/3ttw2cva'));
 

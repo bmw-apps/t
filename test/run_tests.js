@@ -3551,11 +3551,11 @@ function inBox(x, y, box) {
         assert.strictEqual(appSpec.id, 'id7_cockpit_plus');
         assert.strictEqual(appSpec.title, 'Cockpit+ PL');
         assert.strictEqual(appSpec.loggingId, 'OA7C');
-        assert.strictEqual(appSpec.version, '0.9.35');
+        assert.strictEqual(appSpec.version, '0.10.1');
         assert.strictEqual(appSpec.requires && appSpec.requires['cluster-render'], '2.10.0');
         assert.strictEqual(appSpec.requires && appSpec.requires['waze-on-cluster'], '2.18.5');
         assert.strictEqual(appSpec.requires && appSpec.requires['robertn_waze_cluster'], '0.10.2');
-        assert.strictEqual(appSpec.requires && appSpec.requires['cockpit-fullview'], '1.1.2');
+        assert.strictEqual(appSpec.requires && appSpec.requires['cockpit-fullview'], '1.2.0');
         assert(!appSpec.npmFiles, 'jpeg_decoder.js must be bundled directly without npmFiles');
         assert(fs.existsSync(path.join(APP_DIR, 'jpeg_decoder.js')));
 
